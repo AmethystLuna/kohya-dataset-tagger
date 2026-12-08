@@ -7,6 +7,11 @@
  *    thumbUrl(path, THUMB_SIZE.GRID) which is /api/images/thumb?size=grid;
  *  - at most THUMB_CONCURRENCY thumbnail requests are in flight at a time, so a
  *    219 entry directory can never open 219 sockets;
+ *  - which tiles reach that queue is decided by a **measured window** (see the
+ *    loading-window block in createGallery), not by one IntersectionObserver per
+ *    tile: per-tile observers made every scroll frame cost more the bigger the
+ *    folder was, and a recursive listing of a few thousand images froze the page
+ *    while the queue starved;
  *  - a tile the user has scrolled onto is served before the tiles that are only
  *    inside the prefetch margin, so the first screen's backlog never outranks
  *    what is actually on screen;
@@ -21,6 +26,35 @@ import { t } from "./strings.js";
 import { samePath, revealRow } from "./navscroll.js";
 
 export const THUMB_CONCURRENCY = 6;
+
+/**
+ * How many decoded thumbnails a settled gallery keeps (the low watermark).
+ *
+ * A grid thumbnail is at most 320x320 px (GRID_THUMB, 2x DPR) and a decoded
+ * bitmap costs 4 bytes per pixel: ~410 KB worst case, ~250 KB typical. 160 of
+ * them cap the tab at roughly 40-64 MB. Without a budget the gallery kept every
+ * tile it had ever scrolled past - one screen is ~12 tiles, so a 10 000 image
+ * recursive listing accumulated thousands of decoded bitmaps and the tab died.
+ *
+ * Reclaiming a decoded bitmap is NOT free: dropping its src changes the image's
+ * intrinsic size, which invalidates layout, and in a 10 000 tile grid one such
+ * layout is ~80-270 ms. Measured 2026-11-08: reclaiming per image while scrolling
+ * brought the p95 frame back to 350-500 ms. So reclaim happens in BATCHES, at
+ * the high watermark below or 250 ms after scrolling stops (see scheduleReclaim),
+ * never one image at a time on the scroll path.
+ */
+export const THUMB_RESIDENT_BUDGET = 160;
+
+/**
+ * When a continuous scroll pushes past this many decoded bitmaps, the batch
+ * reclaim runs immediately instead of waiting for the scroll to stop. The gap to
+ * the low watermark is what makes reclaim one layout per batch, and it is the
+ * tab's hard ceiling: 280 bitmaps is ~70-115 MB.
+ */
+export const THUMB_RESIDENT_HIGH = 280;
+
+/** How long the gallery must be still before it reclaims down to the low watermark. */
+const THUMB_RECLAIM_IDLE_MS = 250;
 
 const ROOT_MARGIN_PX = 400;
 const MARQUEE_MIN_PX = 4;
@@ -153,7 +187,11 @@ function makeTile(item, index, onError) {
 
   const img = document.createElement("img");
   img.className = "tile-img";
-  img.loading = "lazy";
+  // Deliberately NOT loading="lazy": the loader is the only gate that decides
+  // what is fetched, and a lazy image that is hidden (a filter pass) or was
+  // scrolled away from before its request starts never fires load or error at
+  // all (measured in Chrome, 2026-11-08). The loader's slot for it would never
+  // come back, and six such tiles stop every thumbnail on the page for good.
   img.decoding = "async";
   img.width = THUMB_PLACEHOLDER_PX;
   img.height = THUMB_PLACEHOLDER_PX;
@@ -207,7 +245,8 @@ function makeDirCard(dir, onOpenDir) {
   for (const sample of samples.slice(0, side * side)) {
     const img = document.createElement("img");
     img.className = "dir-thumb";
-    img.loading = "lazy";
+    // Same reason as the tiles: the loader decides, and a lazy image that never
+    // fires load/error would keep its slot forever.
     img.decoding = "async";
     img.alt = "";
     img.dataset.path = sample;
@@ -239,6 +278,13 @@ export function createGallery(options) {
   const onOpenDir = options.onOpenDir || (() => {});
 
   const loader = new ThumbLoader(options.thumbConcurrency);
+  //: The settled ceiling, and the emergency one it reclaims from. Overridable
+  //: like the concurrency cap, because a criterion needs a budget it can reach in
+  //: a few scrolls; the gap keeps its shape (one batch, at most 1.75x the low).
+  const residentBudget = Number(options.thumbResidentBudget) > 0
+    ? Math.floor(Number(options.thumbResidentBudget))
+    : THUMB_RESIDENT_BUDGET;
+  const residentHigh = Math.max(residentBudget + 24, Math.round(residentBudget * 1.75));
   const tiles = new Map();
   let items = [];
   let dirs = [];
@@ -250,51 +296,258 @@ export function createGallery(options) {
   let cursorIndex = -1;
   let anchorIndex = -1;
   let suppressClick = false;
-  let observer = null;
-  let viewportObserver = null;
-  //: Whether each tile is inside the viewport right now. The two observers can
-  //: deliver in either order, so the prefetch callback may read this before the
-  //: viewport callback has recorded anything (a missing entry means prefetch).
-  const tileOnScreen = new WeakMap();
-  //: Tiles already handed to the loader. The observers keep observing now, so a
-  //: tile crossing the prefetch margin twice must not be requested twice.
-  const requested = new WeakSet();
+  // ---- the loading window ------------------------------------------------
+  //
+  // Why not one IntersectionObserver per tile: Chrome recomputes the
+  // intersection of EVERY observed target on every scroll frame, so watching the
+  // tiles individually made the cost of a scroll grow with the number of images
+  // in the folder. Measured 2026-11-08, headless Chrome 1280x900, 10 000 tiles in
+  // one recursive listing, a 500px scroll step (p95 frame):
+  //
+  //   before (in-flow thumbnail, two observers per tile)   450 ms
+  //   with .tile-img out of flow (see app.css)              83 ms
+  //   ...and this window instead of the per-tile observers   33 ms
+  //   nothing loading at all                                17 ms
+  //
+  // Two costs, not one: each arriving thumbnail re-laid out the whole grid (a
+  // replaced element's box changes when its bitmap lands), and the observers then
+  // added their own per-target cost on top. Half a second per frame is what "the
+  // gallery stops loading" looks like - the page cannot paint, so the six
+  // thumbnails in flight crawl. The CSS half is in app.css; this is the other.
+  //
+  // The window asks the layout once per layout change - one
+  // getBoundingClientRect() per card/tile, measured 8-14 ms at 10 000 tiles - and
+  // then answers "what is near the viewport" with a binary search on the scroll
+  // position: O(log n) per frame, whatever the folder holds. Bounded concurrency,
+  // the 400px prefetch margin, "on screen first" and the demotion of a tile that
+  // scrolls back out are all unchanged.
 
-  function ensureObserver() {
-    if (observer || typeof IntersectionObserver !== "function") return observer;
-    observer = new IntersectionObserver((entries) => {
-      for (const entry of entries) {
-        if (!entry.isIntersecting) continue;
-        const img = entry.target;
-        const path = img.dataset.path;
-        if (!path || requested.has(img)) continue;
-        requested.add(img);
-        loader.request(img, thumbUrl(path, THUMB_SIZE.GRID), tileOnScreen.get(img) === true);
-      }
-    }, { root: null, rootMargin: ROOT_MARGIN_PX + "px", threshold: 0.01 });
-    // The prefetch observer is 400px early on purpose, and that margin is
-    // exactly what must NOT decide priority. This second observer has no
-    // margin, so isIntersecting means "the user can see it"; the loader is told
-    // after every crossing, which is how a tile scrolled into view overtakes
-    // the prefetches that were queued for the first screen.
-    viewportObserver = new IntersectionObserver((entries) => {
-      for (const entry of entries) {
-        tileOnScreen.set(entry.target, entry.isIntersecting);
-        loader.prioritize(entry.target, entry.isIntersecting);
-      }
-    }, { root: null, rootMargin: "0px", threshold: 0.01 });
-    return observer;
+  //: [{ el, imgs, top, bottom }] in layout order; rebuilt when the layout may
+  //: have changed (a render, a filter pass, a resize), never on scroll.
+  let windowEntries = [];
+  //: The tops of windowEntries, in the same order - the binary search's input.
+  let entryTops = [];
+  let windowDirty = false;
+  let windowFrame = 0;
+  let reclaimFrame = 0;
+  let idleReclaim = 0;
+  let resizeWatcher = null;
+  //: Images already handed to the loader. The window runs again on every scroll,
+  //: so an entry that leaves the band and comes back must not be requested twice.
+  const requested = new WeakSet();
+  //: Images the loader currently treats as on screen. A tile that scrolls back
+  //: out has to fall behind the prefetches again, exactly as the zero-margin
+  //: observer used to tell it, so the window says so on the next pass.
+  let prioritized = new Set();
+  //: Images whose bitmap is in the page right now (load finished, not reclaimed).
+  //: This is the set the resident budget caps.
+  const resident = new Set();
+  //: img -> its index in windowEntries, rebuilt by measureWindow. Used to rank a
+  //: resident bitmap by how far from the viewport its tile sits.
+  let entryIndexOf = new WeakMap();
+
+  /** The one place that reads the layout: content-space boxes for every card and tile. */
+  function measureWindow() {
+    windowDirty = false;
+    const containerBox = container.getBoundingClientRect ? container.getBoundingClientRect() : null;
+    const originTop = containerBox ? Number(containerBox.top) || 0 : 0;
+    const scrollTop = Number(container.scrollTop) || 0;
+    const entries = [];
+    const add = (el, imgs) => {
+      if (!el || el.hidden === true) return;
+      const box = el.getBoundingClientRect ? el.getBoundingClientRect() : null;
+      const top = box ? (Number(box.top) || 0) - originTop + scrollTop : 0;
+      const bottom = box ? (Number(box.bottom) || 0) - originTop + scrollTop : top;
+      entries.push({ el, imgs: (imgs || []).filter(Boolean), top, bottom });
+    };
+    entryIndexOf = new WeakMap();
+    for (const entry of dirCards.values()) add(entry.card, entry.images);
+    for (const path of visible) {
+      const tile = tiles.get(path);
+      if (tile) add(tile.figure, [tile.img]);
+    }
+    windowEntries = entries;
+    entryTops = entries.map((item) => item.top);
+    for (let index = 0; index < entries.length; index += 1) {
+      for (const img of entries[index].imgs) entryIndexOf.set(img, index);
+    }
   }
 
-  /** Hand one tile to the observers, or straight to the loader when there are none. */
-  function observeTile(img) {
-    const io = ensureObserver();
-    if (!io) {
-      loader.request(img, thumbUrl(img.dataset.path, THUMB_SIZE.GRID));
+  function firstEntryAtOrAfter(top) {
+    let low = 0;
+    let high = entryTops.length;
+    while (low < high) {
+      const mid = (low + high) >> 1;
+      if (entryTops[mid] < top) low = mid + 1;
+      else high = mid;
+    }
+    return low;
+  }
+
+  /** Index range of the entries overlapping [scrollTop - margin, scrollTop + clientHeight + margin]. */
+  function bandEntries(margin) {
+    const scrollTop = Number(container.scrollTop) || 0;
+    const height = Number(container.clientHeight) || 0;
+    const startY = scrollTop - margin;
+    const endY = scrollTop + height + margin;
+    let from = firstEntryAtOrAfter(startY);
+    // A grid row is not the unit here: a card can start above the band and still
+    // reach into it, so step back while the previous entry overlaps the band.
+    while (from > 0 && windowEntries[from - 1].bottom > startY) from -= 1;
+    let to = from - 1;
+    while (to + 1 < windowEntries.length && windowEntries[to + 1].top <= endY) to += 1;
+    return { from, to };
+  }
+
+  function handToLoader(entry, onScreen, marked) {
+    for (const img of entry.imgs) {
+      const path = img.dataset ? img.dataset.path : null;
+      if (!path) continue;
+      if (onScreen) marked.add(img);
+      if (requested.has(img)) {
+        // Already queued or in flight: the loader can only re-rank the queue, so
+        // this is how a tile scrolled into view overtakes the prefetches.
+        loader.prioritize(img, onScreen);
+        continue;
+      }
+      requested.add(img);
+      img.addEventListener("load", () => {
+        resident.add(img);
+        // Loading is what fills the budget. Past the high watermark the batch
+        // reclaim runs at once (one layout per batch, not per image); otherwise
+        // armIdleReclaim() settles it once the scrolling stops.
+        if (resident.size > residentHigh) scheduleReclaim();
+      }, { once: true });
+      loader.request(img, thumbUrl(path, THUMB_SIZE.GRID), onScreen);
+    }
+  }
+
+  /**
+   * Give a decoded bitmap back: drop the src so the browser can collect it, and
+   * forget the tile was ever asked for, so scrolling back re-requests it (the
+   * response is an immutable HTTP-cache hit, not a fresh decode of the original).
+   *
+   * Only a settled bitmap is ever reclaimed. Aborting an in-flight request by
+   * removing src fires neither load nor error, and the loader's slot for it would
+   * never come back - the same trap that made loading="lazy" dangerous.
+   */
+  function evictThumbnail(img) {
+    resident.delete(img);
+    requested.delete(img);
+    prioritized.delete(img);
+    img.classList.remove("is-loaded", "is-error");
+    img.removeAttribute("src");
+    img.removeAttribute("srcset");
+  }
+
+  /**
+   * Keep the decoded-bitmap budget: reclaim from the far end of the layout,
+   * farthest first. "Far" is measured from the Viewport band plus the prefetch
+   * bands either side of it, because those are the tiles the next scroll will
+   * need - inside that zone nothing is ever reclaimed, so eviction can never
+   * turn into a request/decode loop for a tile the window is still preparing.
+   */
+  function reclaimThumbnails(zone, limit) {
+    if (resident.size <= limit) return;
+    const ranked = [];
+    for (const img of resident) {
+      const index = entryIndexOf.get(img);
+      let distance;
+      if (index === undefined) distance = Infinity;
+      else if (index < zone.from) distance = zone.from - index;
+      else if (index > zone.to) distance = index - zone.to;
+      else distance = 0;
+      ranked.push({ img, distance });
+    }
+    ranked.sort((a, b) => b.distance - a.distance);
+    let over = resident.size - limit;
+    for (const item of ranked) {
+      if (over <= 0) break;
+      if (item.distance === 0) break; // sorted: everything left is in the zone too
+      evictThumbnail(item.img);
+      over -= 1;
+    }
+  }
+
+  function applyWindow() {
+    windowFrame = 0;
+    if (windowEntries.length === 0) return;
+    if (!(Number(container.clientHeight) > 0)) {
+      // No layout to measure (a harness DOM, or a container the browser has not
+      // laid out yet). Hand every entry over and let the loader's own cap decide
+      // the order; a real gallery always has a clientHeight.
+      for (const entry of windowEntries) handToLoader(entry, false, new Set());
+      prioritized = new Set();
       return;
     }
-    io.observe(img);
-    viewportObserver.observe(img);
+    const onScreen = bandEntries(0);
+    const near = bandEntries(ROOT_MARGIN_PX);
+    const marked = new Set();
+    for (let index = near.from; index <= near.to; index += 1) {
+      handToLoader(windowEntries[index], index >= onScreen.from && index <= onScreen.to, marked);
+    }
+    // Whatever was on screen a moment ago and is not any more goes back to being
+    // a prefetch - a queued tile the user scrolled past must not hold the queue.
+    for (const img of prioritized) {
+      if (!marked.has(img)) loader.prioritize(img, false);
+    }
+    prioritized = marked;
+    if (resident.size > residentHigh) scheduleReclaim();
+    // Whatever is still over budget once the user stops scrolling is reclaimed
+    // then: the batch costs one grid layout, which must not land on a scroll frame.
+    armIdleReclaim();
+  }
+
+  /**
+   * Reclaim a batch on the next frame. One layout for the whole batch, at a
+   * moment the scroll path has already finished with the frame.
+   */
+  function scheduleReclaim() {
+    if (reclaimFrame) return;
+    const run = () => {
+      reclaimFrame = 0;
+      if (!(Number(container.clientHeight) > 0) || windowEntries.length === 0) return;
+      reclaimThumbnails(bandEntries(ROOT_MARGIN_PX), residentBudget);
+    };
+    reclaimFrame = typeof requestAnimationFrame === "function" ? requestAnimationFrame(run) : window.setTimeout(run, 0);
+  }
+
+  function armIdleReclaim() {
+    if (idleReclaim) window.clearTimeout(idleReclaim);
+    idleReclaim = window.setTimeout(() => {
+      idleReclaim = 0;
+      if (resident.size > residentBudget) scheduleReclaim();
+    }, THUMB_RECLAIM_IDLE_MS);
+  }
+
+  /** Read the layout again on the next frame, then hand the window over. */
+  function invalidateWindow() {
+    windowDirty = true;
+    scheduleWindow();
+  }
+
+  function scheduleWindow() {
+    if (windowFrame) return;
+    const run = () => {
+      windowFrame = 0;
+      if (windowDirty) measureWindow();
+      applyWindow();
+    };
+    if (typeof requestAnimationFrame === "function") windowFrame = requestAnimationFrame(run);
+    else windowFrame = window.setTimeout(run, 0);
+  }
+
+  container.addEventListener("scroll", () => scheduleWindow(), { passive: true });
+
+  /**
+   * The side panels are draggable, so the column count can change without a
+   * scroll: every measured box is stale from that moment on. The watcher is on
+   * the container itself, so it survives clearImages().
+   */
+  function watchResize() {
+    if (resizeWatcher || typeof ResizeObserver !== "function") return;
+    resizeWatcher = new ResizeObserver(() => invalidateWindow());
+    resizeWatcher.observe(container);
   }
 
   function notify() {
@@ -554,8 +807,15 @@ export function createGallery(options) {
   // ---- public API --------------------------------------------------------
   function clearImages() {
     loader.reset();
-    if (observer) { observer.disconnect(); observer = null; }
-    if (viewportObserver) { viewportObserver.disconnect(); viewportObserver = null; }
+    // The measured boxes describe the level that is being thrown away. A frame
+    // that is already queued is harmless: it finds nothing to hand over.
+    windowEntries = [];
+    entryTops = [];
+    entryIndexOf = new WeakMap();
+    resident.clear();
+    if (idleReclaim) { window.clearTimeout(idleReclaim); idleReclaim = 0; }
+    reclaimFrame = 0;
+    windowDirty = false;
     for (const tile of tiles.values()) {
       // Drop the src attribute so the decoded bitmap of the previous directory
       // can be collected instead of piling up in the image cache.
@@ -579,18 +839,23 @@ export function createGallery(options) {
     for (const dir of dirs) {
       const built = makeDirCard(dir, onOpenDir);
       dirImgs.push(...built.images);
-      dirCards.set(dir.path, { card: built.card, count: built.count, dir });
+      // The card's previews travel with the card, in layout order: the window
+      // hands them over as one unit, so a card is either prepared or not.
+      dirCards.set(dir.path, { card: built.card, count: built.count, dir, images: built.images });
       frag.append(built.card);
-      for (const img of built.images) observeTile(img);
     }
     items.forEach((item, index) => {
       const tile = makeTile(item, index, onThumbError);
       tile.img.dataset.path = item.path;
       tiles.set(item.path, tile);
       frag.append(tile.figure);
-      observeTile(tile.img);
     });
     container.append(frag);
+    watchResize();
+    // The layout is read on the next frame, not here: the browser has not laid
+    // the new grid out yet, and measuring now would force that layout inside the
+    // same task that built 10 000 tiles.
+    invalidateWindow();
   }
 
   /**
@@ -621,6 +886,9 @@ export function createGallery(options) {
       if (!keep.has(path)) { selected.delete(path); pruned = true; }
     }
     for (const [path, tile] of tiles) tile.figure.hidden = !keep.has(path);
+    // Hidden tiles are not laid out, so hiding them re-packs the grid: the
+    // measured boxes (and the row the visible ones sit in) have moved.
+    invalidateWindow();
     if (pruned) paintSelection();
     if (activePath && !keep.has(activePath)) setActive(null);
     // keep the keyboard cursor where it was when the filter is re-applied

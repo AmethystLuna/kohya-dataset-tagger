@@ -59,6 +59,7 @@ The Python environment is **the repository's own `.venv`** (about 250 MB, **torc
 .\.venv\Scripts\python.exe tools\check_provider.py       # the provider onnxruntime **actually** uses
 .\.venv\Scripts\python.exe tools\e2e_smoke.py            # real HTTP end to end (requires a running service)
 .\.venv\Scripts\python.exe tools\measure_web_layout.py    # real layout geometry in headless Chrome (canned /api/*; needs no service and no dataset)
+node tools/measure_gallery_loading.mjs --tiles 10000      # gallery scroll cost in real headless Chrome (frame p50/p95/max; needs no service, dataset or Python)
 python -m pytest test/test_docs_index.py -q                # documentation gate (standard library only, system python works)
 ```
 

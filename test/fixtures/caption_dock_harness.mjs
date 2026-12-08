@@ -118,7 +118,9 @@ globalThis.document = {
   removeEventListener() {},
   querySelectorAll: () => [],
 };
-// No IntersectionObserver: gallery.js then requests the thumbnails immediately.
+// The fake container reports no clientHeight, so gallery.js's loading window
+// hands every tile over (its "no layout to measure" fallback) and the loader's
+// own cap decides the order. The handover happens one tick after setImages().
 globalThis.window = { setTimeout, clearTimeout, addEventListener() {}, removeEventListener() {} };
 
 const tick = () => new Promise((resolve) => setTimeout(resolve, 0));

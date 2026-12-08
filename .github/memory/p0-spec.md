@@ -1496,11 +1496,16 @@ the image files inside the folder".
   browsing images, not browsing folders; with the recursive switch on, `images` is non-empty and the cards
   simply do not appear;
 - thumbnails reuse `/api/images/thumb?size=grid` and the gallery's **bounded concurrency +
-  IntersectionObserver lazy loading**, so 219 directories do not open hundreds of connections at once.
-  Since 2026-09-20 the same loader also **serves the tiles on screen first**: the 400px prefetch margin
-  decides *whether* a tile is queued, and a second zero-margin observer decides its priority, so scrolling
-  never puts the visible images behind the first screen's backlog
-  ([changelog/gallery-scroll-priority](changelog/gallery-scroll-priority.md));
+  lazy loading through a measured window** (2026-11-08; it replaced one IntersectionObserver per tile,
+  which made every scroll frame cost more the bigger the folder was), so 219 directories do not open
+  hundreds of connections at once. The 400px prefetch margin decides *whether* a tile is queued, and the
+  tiles inside the viewport are ranked ahead of the prefetches - including demotion when they scroll back
+  out - so scrolling never puts the visible images behind the first screen's backlog
+  ([changelog/gallery-scroll-priority](changelog/gallery-scroll-priority.md),
+  [changelog/gallery-loading-window](changelog/gallery-loading-window.md)). **The decoded bitmaps are
+  bounded too**: a resident budget with two watermarks, reclaimed in batches from the far end of the
+  layout and never inside the viewport's zone, so a 10 000 image listing cannot accumulate thousands
+  of decoded thumbnails ([thumbnail-pipeline](thumbnail-pipeline.md));
   changing directories releases the bitmap with `removeAttribute("src")` together with the image tiles;
 - clicking a card goes straight through the existing `openDir(dir.path)`: allowlist, breadcrumb and hash all
   follow the same path, with no second navigation route;

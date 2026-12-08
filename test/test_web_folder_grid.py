@@ -93,7 +93,13 @@ def test_gallery_renders_one_card_per_directory() -> None:
     assert 't("folder.openTitle"' in body, "the card has no readable title"
     assert "card.addEventListener(\"click\"" in body, "the card has no click handler"
     assert "onOpenDir(" in body, "the card click is not surfaced through a callback"
-    assert 'loading = "lazy"' in body, "mosaic thumbnails must lazy-load"
+    # The gallery's loading window is the only gate that decides what is fetched;
+    # loading="lazy" would be a second, invisible one, and an image that never
+    # starts never fires load/error - its loader slot would stay taken forever.
+    # The card's previews are handed over as one unit when the card is near the
+    # viewport (gallery.js: windowEntries / handToLoader).
+    assert 'img.loading = "lazy"' not in body, "mosaic thumbnails must not be loading=lazy"
+    assert "handToLoader(" in body, "the card's previews never reach the loader"
 
 
 def test_folder_cards_only_appear_at_a_folder_only_level() -> None:

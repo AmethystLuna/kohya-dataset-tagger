@@ -138,6 +138,33 @@ def test_the_filtered_empty_state_offers_the_way_out() -> None:
 # ---------------------------------------------------------------------------
 
 
+def test_thumbnail_box_does_not_depend_on_its_bitmap() -> None:
+    """A thumbnail that arrives must not lay the grid out again.
+
+    A replaced element changes its box when its bitmap lands, and while that
+    image is laid out in flow the size change invalidates layout for every
+    ancestor - which re-lays out the whole gallery grid once per arriving
+    thumbnail. Measured 2026-11-08 in headless Chrome at 10 000 tiles: one 500px
+    scroll step cost p95 450 ms per frame with the image in flow, 33 ms with it
+    out of flow (a single grid layout at that size is ~270 ms, and the trace
+    names "LayoutInvalidationTracking | Size changed | IMG.tile-img"). The frame
+    owns the square (aspect-ratio) and the border, so nothing moves visually.
+    """
+    css = CSS.read_text(encoding="utf-8")
+    match = re.search(r"\.tile-img\s*\{([^}]*)\}", css)
+    assert match is not None, "app.css has no .tile-img rule"
+    rule = match.group(1)
+    assert "position: absolute" in rule, (
+        "the thumbnail must be out of flow, or every arriving bitmap re-lays out the whole grid"
+    )
+    assert "inset: 0" in rule, "an out-of-flow thumbnail still has to fill its frame"
+    frame = re.search(r"\.tile-frame\s*\{([^}]*)\}", css)
+    assert frame is not None, "app.css has no .tile-frame rule"
+    assert "position: relative" in frame.group(1), (
+        "the absolutely positioned thumbnail needs its frame as the containing block, or it escapes the tile"
+    )
+
+
 def test_loader_marks_in_flight_tiles() -> None:
     source = GALLERY.read_text(encoding="utf-8")
     assert 'img.classList.add("is-loading")' in source, "an in-flight thumbnail is not marked"
@@ -163,14 +190,23 @@ def test_thumbnail_loader_behaves_headlessly_against_a_fake_image() -> None:
 
 
 def test_scrolled_into_view_tiles_are_served_before_the_backlog() -> None:
-    """The queue is bounded, so its order is what the user feels.
+    """The queue is bounded, so its order is what the user feels - and so is its size.
 
-    One directory queues far more thumbnails than THUMB_CONCURRENCY, so a tile
-    that comes into view on scroll used to wait behind every prefetch the first
-    screen had already queued - the images the user was looking at arrived last.
-    The mechanism is two observers (a 400px margin to prefetch, no margin to know
-    what is on screen), and the second one has to re-rank the loader's queue;
-    only running the real gallery shows that.
+    One level holds far more thumbnails than THUMB_CONCURRENCY, so two claims
+    have to hold together: only the tiles near the viewport may reach the queue
+    at all, and a tile that comes into view on scroll must overtake the
+    prefetches the first screen had already queued (a tile scrolled back out must
+    fall behind them again). The mechanism is gallery.js's measured window - the
+    layout is read once per layout change and the scroll position is binary
+    searched - which replaced one IntersectionObserver per tile; the harness has
+    a real geometry model and drives container.scrollTop. Only running the real
+    gallery shows either claim.
+
+    The same harness covers the decoded-bitmap budget: the resident set must stay
+    under the high watermark while scrolling and settle at the low one, reclaim
+    runs in batches (one bitmap costs a grid layout, so it may not sit on the
+    scroll path), the window's zone is never reclaimed, and a reclaimed tile
+    re-requests when it scrolls back. Measurements: .github/memory/thumbnail-pipeline.md.
     """
     node = shutil.which("node")
     if node is None:

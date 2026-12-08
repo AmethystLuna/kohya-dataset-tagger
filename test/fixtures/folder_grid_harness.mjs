@@ -97,8 +97,11 @@ globalThis.document = {
   addEventListener() {},
   removeEventListener() {},
 };
-// No IntersectionObserver on purpose: gallery.js then loads the thumbnails
-// immediately, which is what lets this harness observe the img src.
+// The fake container reports no clientHeight, which is the gallery's "no layout
+// to measure" case: the loading window then hands every card over and lets the
+// loader's own cap decide the order. That is what lets this harness observe the
+// img src at all - and it is one frame after setImages(), so the first
+// assertions below await a tick.
 globalThis.window = { setTimeout, clearTimeout, addEventListener() {}, removeEventListener() {} };
 
 const galleryMod = await import(pathToFileURL(WEB + "/js/gallery.js").href);
@@ -125,6 +128,10 @@ gallery.setImages([], [
   { name: "overflow", path: "/data/overflow", image_count: 20, preview_images: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12].map(shot) },
 ]);
 
+// The loading window reads the layout on the next frame, so the handover to the
+// loader happens one tick after setImages().
+await new Promise((resolve) => setTimeout(resolve, 0));
+
 const cards = byClass(container, "dir-card");
 if (cards.length !== 4) throw new Error("expected 4 folder cards, got " + cards.length);
 const [solo, trio, post, overflow] = cards;
@@ -149,7 +156,11 @@ if (String(imgs[0].src).indexOf("size=grid") < 0) {
 if (String(imgs[0].src).indexOf(encodeURIComponent(SAMPLES[0])) < 0) {
   throw new Error("thumbnail src does not point at the sampled image: " + imgs[0].src);
 }
-if (imgs[0].loading !== "lazy") throw new Error("folder thumbnails must be lazy");
+// The loader is the only gate that decides what is fetched. loading="lazy"
+// would add a second, invisible one: a lazy image that is hidden (a filter pass)
+// or scrolled away before its request starts never fires load or error, and the
+// loader's slot for it is never returned.
+if (imgs[0].loading === "lazy") throw new Error("folder thumbnails must not be loading=lazy");
 
 const name = byClass(post, "dir-name")[0];
 if (!name || name.textContent !== "1_post") throw new Error("folder name not rendered");

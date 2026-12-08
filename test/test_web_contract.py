@@ -373,7 +373,14 @@ def test_gallery_only_uses_grid_thumbnails_with_bounded_concurrency() -> None:
     assert "THUMB_SIZE.GRID" in text, "the gallery must take thumbnails with THUMB_SIZE.GRID"
     assert "THUMB_SIZE.PREVIEW" not in text, "the gallery must not request the preview size"
     assert ".jpeg" not in text and ".png" not in text, "original-image extensions must not appear in the gallery (= would load originals)"
-    assert re.search(r'loading\s*=\s*"lazy"', text), "thumbnail img must carry loading=\"lazy\""
+    # The loader is the only gate that decides what is fetched, and it needs
+    # every started request to end in load or error: a loading="lazy" image that
+    # is hidden (a filter pass) or scrolled far away before its request starts
+    # never fires either event, so its slot is never returned and six of them stop
+    # every thumbnail for good. Measured in Chrome, 2026-11-08.
+    assert not re.search(r"img\.loading\s*=", text), (
+        'gallery thumbnails must not be loading="lazy" (the loader already gates what is fetched)'
+    )
     match = EXPORT_CONST_RE.search(text)
     assert match, "gallery.js does not export a concurrency-cap constant"
     name, value = match.group(1), int(match.group(2))

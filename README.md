@@ -8,7 +8,7 @@
 
 <p align="center">
   <a href="https://github.com/AmethystLuna/kohya-dataset-tagger/actions/workflows/ci.yml"><img src="https://github.com/AmethystLuna/kohya-dataset-tagger/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
-  <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-blue.svg" alt="License: MIT"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/License-MITNC--1.0-red.svg" alt="License: MITNC-1.0"></a>
   <a href="https://www.python.org/downloads/"><img src="https://img.shields.io/badge/python-3.10%2B-blue.svg" alt="Python 3.10+"></a>
   <a href="https://afdian.com/a/amethystluna"><img src="https://img.shields.io/badge/%E7%88%B1%E5%8F%91%E7%94%B5-Afdian-946CE6" alt="Sponsor on Afdian"></a>
 </p>
@@ -150,4 +150,6 @@ If this tool saves you time on a dataset, you can support its development on Afd
 
 ## License
 
-[MIT](LICENSE) © 2026 AmethystLuna.
+[MIT + NO CLAUDE License (MITNC-1.0)](LICENSE) © 2026 AmethystLuna.
+
+MIT-style terms for everyone except Anthropic, PBC and its affiliates. This is a source-available license, not OSI-approved open source; see the [MITNC-1.0 definition](https://github.com/the-shop/mitnc) for the full terms.

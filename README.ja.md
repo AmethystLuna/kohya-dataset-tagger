@@ -8,7 +8,7 @@
 
 <p align="center">
   <a href="https://github.com/AmethystLuna/kohya-dataset-tagger/actions/workflows/ci.yml"><img src="https://github.com/AmethystLuna/kohya-dataset-tagger/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
-  <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-blue.svg" alt="License: MIT"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/License-MITNC--1.0-red.svg" alt="License: MITNC-1.0"></a>
   <a href="https://www.python.org/downloads/"><img src="https://img.shields.io/badge/python-3.10%2B-blue.svg" alt="Python 3.10+"></a>
   <a href="https://afdian.com/a/amethystluna"><img src="https://img.shields.io/badge/%E7%88%B1%E5%8F%91%E7%94%B5-Afdian-946CE6" alt="Afdian で支援する"></a>
 </p>
@@ -150,4 +150,6 @@ Issue とプルリクエストは英語でも中国語でも歓迎する。ツ�
 
 ## ライセンス
 
-[MIT](LICENSE) © 2026 AmethystLuna.
+[MIT + NO CLAUDE License (MITNC-1.0)](LICENSE) © 2026 AmethystLuna.
+
+Anthropic, PBC とその関連会社を除くすべての人に MIT 的な条件を認めます。これは OSI 承認のオープンソースではなく、ソースアベイラブルなライセンスです。全文は [MITNC-1.0 の定義](https://github.com/the-shop/mitnc) を参照。

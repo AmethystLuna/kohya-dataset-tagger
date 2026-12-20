@@ -10,6 +10,13 @@ dataset) is not repeated here: it lives next to the code, in
 
 ## [Unreleased]
 
+### Changed
+
+- **Relicensed from MIT to the [MIT + NO CLAUDE License (MITNC-1.0)](LICENSE).** It keeps MIT-style
+  terms for everyone except Anthropic, PBC and its affiliates and is source-available, not
+  OSI-approved open source; the [MITNC-1.0 definition](https://github.com/the-shop/mitnc) has the
+  full terms.
+
 ## [0.3.0] - 2026-11-08
 
 ### Added

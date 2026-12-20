@@ -156,4 +156,4 @@ there is treated as unfinished:
 - Run `python tools/check_relevant.py --full` before opening the pull request and paste what it
   printed. The [pull request template](.github/PULL_REQUEST_TEMPLATE.md) asks for the parts that
   have been missed before.
-- Contributions are accepted under the [MIT License](LICENSE) — inbound equals outbound.
+- Contributions are accepted under the [MIT + NO CLAUDE License (MITNC-1.0)](LICENSE) — inbound equals outbound.

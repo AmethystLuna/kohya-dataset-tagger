@@ -22,7 +22,7 @@ with it:
 
 | Added | Notes |
 |---|---|
-| `LICENSE` | MIT; `pyproject.toml` declares it with PEP 639 (`license = "MIT"`, `license-files`, `setuptools>=77`). No `License ::` classifier - PEP 639 deprecates it |
+| `LICENSE` | MIT at publication; relicensed to the MIT + NO CLAUDE License (MITNC-1.0) on 2026-12-20, see [mitnc-license](mitnc-license.md). `pyproject.toml` declares the licence with PEP 639 (`license = "LicenseRef-MITNC-1.0"`, `license-files`, `setuptools>=77`). No `License ::` classifier - PEP 639 deprecates it |
 | `.github/workflows/ci.yml` | `docs` (structure gate), `tests` (Ubuntu 3.10/3.13, Windows 3.10), `network` (weekly, see below) |
 | `.github/dependabot.yml` | pip + github-actions, grouped, weekly |
 | `CONTRIBUTING.md` | setup, the two-tier gate, what CI runs, the five rules a change has to respect |

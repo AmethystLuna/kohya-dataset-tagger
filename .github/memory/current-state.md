@@ -46,6 +46,10 @@ skip) had **21 failed + 21 errors**; the suite on a clone with **no private conf
 (the gate line above). The Ubuntu CI jobs are reasoned, not measured: this machine has no Linux and no Docker.
 See [changelog/open-source-readiness](changelog/open-source-readiness.md).
 
+**Relicensed to MITNC-1.0 (2026-12-20).** The project moved from MIT to the MIT + NO CLAUDE
+License; `pyproject.toml` uses the SPDX expression `LicenseRef-MITNC-1.0`. See the
+[relicensing record](changelog/mitnc-license.md).
+
 **The front page was reorganised and is now gated in three languages (2026-09-21).** The three READMEs follow
 the documentation rules ([documentation-style](documentation-style.md)): the reader's path first, the
 contributor material under one **Development** section, and the UI's own control names. The documentation

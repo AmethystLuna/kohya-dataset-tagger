@@ -10,8 +10,47 @@ dataset) is not repeated here: it lives next to the code, in
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-27
+
+### Added
+
+- **Automatic face / head / body detection for the crop tool.** `POST /api/crop/detect` reads one
+  image and returns `face` / `head` / `body` boxes in display coordinates (the EXIF-transposed
+  frame the dialog draws). The crop dialog composes them into framing presets - 特写, 胸像, 半身,
+  全身, 群像 - and shows them as a candidate strip under the stage; applying one is an ordinary
+  box change: undoable (Ctrl/Cmd+Z), ratio-locked, previewable, still written by the unchanged
+  `POST /api/crop/apply`. Candidate composition is pure geometry (`cropbox.compose`): a head
+  derives 特写, a body gives 胸像 / 半身 / 全身, the union of the largest four faces gives 群像;
+  candidates are height-driven so 胸像 and 半身 cannot collapse onto the same rectangle. A manual
+  edit stops automatic application for that image; clicking re-detect always applies its fresh
+  candidate.
+- **Detector catalog and in-page model download.** `GET /api/crop/detectors` lists the face /
+  head / body detectors and whether each is installed (`models/<id>/model.onnx` or the
+  HuggingFace cache layout). `POST /api/crop/detectors/download` fetches a model with progress
+  polling and cancel (`GET /api/crop/detectors/download/status`, `POST .../download/cancel`). No
+  model file ships with the repository: a missing model is a normal state, the panel lists it
+  with its size and a download button, and the crop tool keeps working exactly as before.
+- **Preset chips are intent, never blocked by a missing model.** A chip stays clickable in both
+  directions and only turns dashed while its model is missing. The run tile is the single gate:
+  disabled, with a reason, when no preset is chosen or no chosen preset has a usable model. The
+  detection settings (profile, presets, policy) are remembered in `web/js/detectparams.js`.
+- **The framing resolution is detection's own number, and it lives in the crop dialog.** Under
+  the candidate strip there is a 框选方式 select with two modes and a 框选分辨率 width×height pair
+  (`detectSettings.frameWidth/frameHeight`, 0 = follow) with 跟随目标分辨率. `area` (default)
+  normalises a candidate's area to F.width*F.height under the dialog's ratio; `model` keeps the
+  model-derived box and confirming scales it to F. The pair (1..16384) never writes the shared
+  scaling/export resolution, and the dialog's output target becomes F while detection is on. The
+  detection long side follows F (64..4096 sanity guard). Changing the mode, the pair, or the
+  follow button re-runs detection explicitly - even after a manual edit. With auto framing off
+  the row is hidden and the shared target stays.
+
 ### Changed
 
+- **Directory listings got a fast allowlist path.** `/api/fs/list` no longer resolves every child
+  path through `Path.resolve`: a normal child passes with one `lstat` (symlinks and Windows
+  junctions still get the full allowlist check, and recursive listings check each ancestor
+  once). On a real root (225 subdirectories, 1,863 images): non-recursive median 100.0 -> 56.9
+  ms, recursive 692.7 -> 341.5 ms.
 - **Relicensed from MIT to the [MIT + NO CLAUDE License (MITNC-1.0)](LICENSE).** It keeps MIT-style
   terms for everyone except Anthropic, PBC and its affiliates and is source-available, not
   OSI-approved open source; the [MITNC-1.0 definition](https://github.com/the-shop/mitnc) has the
@@ -157,7 +196,8 @@ own `config_util`, not by a fixture of our own.
 - The service listens on `127.0.0.1` only. See [SECURITY.md](SECURITY.md) before changing that.
 - Requires Python 3.10 or newer. Torch is not needed.
 
-[Unreleased]: https://github.com/AmethystLuna/kohya-dataset-tagger/compare/v0.3.0...HEAD
+[Unreleased]: https://github.com/AmethystLuna/kohya-dataset-tagger/compare/v0.4.0...HEAD
+[0.4.0]: https://github.com/AmethystLuna/kohya-dataset-tagger/releases/tag/v0.4.0
 [0.3.0]: https://github.com/AmethystLuna/kohya-dataset-tagger/releases/tag/v0.3.0
 [0.2.0]: https://github.com/AmethystLuna/kohya-dataset-tagger/releases/tag/v0.2.0
 [0.1.1]: https://github.com/AmethystLuna/kohya-dataset-tagger/releases/tag/v0.1.1

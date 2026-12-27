@@ -5,6 +5,8 @@ without depending on app.py (that is a wave-2 file). All disk writes go to tmp_p
 """
 from __future__ import annotations
 
+import os
+import subprocess
 import types
 from pathlib import Path
 
@@ -45,6 +47,36 @@ def _snapshot(root: Path) -> list:
         st = path.stat()
         out.append((path.relative_to(root).as_posix(), st.st_size, st.st_mtime_ns))
     return out
+
+
+def _make_directory_link(link: Path, target: Path) -> bool:
+    """Create a directory symlink (falling back to a Windows junction, which needs no privilege)."""
+    try:
+        os.symlink(str(target), str(link), target_is_directory=True)
+        return True
+    except OSError:
+        pass
+    if os.name != "nt":
+        return False
+    proc = subprocess.run(
+        ["cmd", "/c", "mklink", "/J", str(link), str(target)],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+    )
+    return proc.returncode == 0
+
+
+def _remove_directory_link(link: Path) -> None:
+    """Remove the link itself, never recurse into its target through it."""
+    try:
+        os.rmdir(link)
+    except OSError:
+        try:
+            os.unlink(link)
+        except OSError:
+            pass
 
 
 @pytest.fixture
@@ -158,6 +190,87 @@ def test_fs_list_recursive_collects_images_but_dirs_stay_one_level(env) -> None:
     assert [i["name"] for i in body["images"]] == ["1.jpeg", "2.jpeg", "1.png"]
     assert [i["has_caption"] for i in body["images"]] == [True, False, False]
     assert body["counts"] == {"images": 3, "dirs": 2, "captions": 1, "missing_captions": 2}
+
+
+def test_fs_list_hides_directory_links_that_escape_the_allowlist(tmp_path: Path) -> None:
+    """A link at the top level or on the recursive path must not leak outside files through a fast allowlist check."""
+    root = tmp_path / "dataset"
+    _jpeg(root / "1_post" / "visible.jpeg")
+    outside = tmp_path / "outside"
+    _jpeg(outside / "secret.jpeg")
+    direct = root / "escape"
+    nested = root / "1_post" / "escape"
+    created: list[Path] = []
+    try:
+        for link in (direct, nested):
+            if not _make_directory_link(link, outside):
+                pytest.skip("this machine can create neither a symlink nor a junction")
+            created.append(link)
+        paths.configure([root])
+        config.load(env={"KOHYA_TAGGER_ROOTS": str(root), "KOHYA_TAGGER_THUMB_CACHE": str(tmp_path / "thumbs")})
+        app = FastAPI()
+        app.include_router(fs_api.router)
+        with TestClient(app) as client:
+            listing = client.get("/api/fs/list", params={"path": str(root)}).json()
+            recursive = client.get("/api/fs/list", params={"path": str(root), "recursive": "true"}).json()
+
+        assert [entry["name"] for entry in listing["dirs"]] == ["1_post"]
+        assert listing["dirs"][0]["image_count"] == 1
+        assert [image["name"] for image in recursive["images"]] == ["visible.jpeg"]
+        assert recursive["counts"]["images"] == 1
+        assert all("escape" not in image["path"] for image in recursive["images"])
+    finally:
+        for link in created:
+            _remove_directory_link(link)
+
+
+def test_fs_list_keeps_directory_links_that_stay_inside_the_allowlist(tmp_path: Path) -> None:
+    root = tmp_path / "dataset"
+    _jpeg(root / "1_post" / "visible.jpeg")
+    alias = root / "alias"
+    try:
+        if not _make_directory_link(alias, root / "1_post"):
+            pytest.skip("this machine can create neither a symlink nor a junction")
+        paths.configure([root])
+        config.load(env={"KOHYA_TAGGER_ROOTS": str(root), "KOHYA_TAGGER_THUMB_CACHE": str(tmp_path / "thumbs")})
+        app = FastAPI()
+        app.include_router(fs_api.router)
+        with TestClient(app) as client:
+            body = client.get("/api/fs/list", params={"path": str(root)}).json()
+        by_name = {entry["name"]: entry for entry in body["dirs"]}
+        assert set(by_name) == {"1_post", "alias"}
+        assert by_name["alias"]["image_count"] == 1
+    finally:
+        _remove_directory_link(alias)
+
+
+def test_fs_list_hides_file_symlinks_that_escape_the_allowlist(tmp_path: Path) -> None:
+    root = tmp_path / "dataset"
+    post = root / "1_post"
+    post.mkdir(parents=True)
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    secret = _jpeg(outside / "secret.jpeg")
+    link = post / "leak.jpeg"
+    try:
+        os.symlink(str(secret), str(link))
+    except OSError:
+        pytest.skip("this machine cannot create file symlinks")
+    try:
+        paths.configure([root])
+        config.load(env={"KOHYA_TAGGER_ROOTS": str(root), "KOHYA_TAGGER_THUMB_CACHE": str(tmp_path / "thumbs")})
+        app = FastAPI()
+        app.include_router(fs_api.router)
+        with TestClient(app) as client:
+            direct = client.get("/api/fs/list", params={"path": str(post)}).json()
+            recursive = client.get("/api/fs/list", params={"path": str(root), "recursive": "true"}).json()
+        assert direct["images"] == []
+        assert recursive["images"] == []
+    finally:
+        try:
+            os.unlink(link)
+        except OSError:
+            pass
 
 
 def test_fs_list_images_carry_has_caption_boolean(env) -> None:

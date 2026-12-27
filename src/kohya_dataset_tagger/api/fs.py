@@ -19,6 +19,8 @@ carry an image count while clicking into it would inevitably 403. If it is visib
 """
 from __future__ import annotations
 
+import os
+import stat
 from pathlib import Path
 from typing import Any
 
@@ -34,6 +36,9 @@ __all__ = ["router"]
 #: How many images a subdirectory's nine-grid preview takes at most (§4.13). The frontend lays it out 3x3, hence 9.
 DIR_PREVIEW_LIMIT = 9
 
+#: Windows marks junctions with this attribute; os.path.islink() does not report them as links.
+_FILE_ATTRIBUTE_REPARSE_POINT = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0)
+
 
 def _under_roots(candidate: Path) -> bool:
     """Whether a child entry is still inside the allowlist (a missing path counts as "in" - it just has not been created yet)."""
@@ -41,6 +46,21 @@ def _under_roots(candidate: Path) -> bool:
         paths.resolve_under_roots(candidate, must_exist=False)
     except paths.PathOutsideRoots:
         return False
+    return True
+
+
+def _entry_under_roots(entry: Path) -> bool:
+    """Whether a child of an already-resolved, allowlisted directory may itself be listed.
+
+    A normal child is inside the allowlist by construction. Only a symlink or Windows junction can lead
+    elsewhere, so only those need the expensive full Path.resolve(); detecting them is one lstat.
+    """
+    try:
+        st = os.lstat(entry)
+    except OSError:
+        return False
+    if stat.S_ISLNK(st.st_mode) or (getattr(st, "st_file_attributes", 0) & _FILE_ATTRIBUTE_REPARSE_POINT):
+        return _under_roots(entry)
     return True
 
 
@@ -78,14 +98,14 @@ def list_directory(
 
     dirs: list[dict[str, Any]] = []
     for child in paths.list_subdirs(target):
-        if not _under_roots(child):
+        if not _entry_under_roots(child):
             continue
         # §4.13: image_count and preview_images come from the same enumeration (count_images is just
         # len(iter_images(...))), so sampling is a single slice - no extra images opened, and never a
         # "the count says yes but the preview does not".
         #
         # Sampling does **not** check the allowlist image by image: the directory itself already passed the
-        # allowlist (the _under_roots call above); only a symlink pointing outside could escape, and when that
+        # allowlist (the entry check above); only a symlink pointing outside could escape, and when that
         # path is actually taken /api/images/thumb 403s and the card hides it as a "thumbnail failed to load"
         # (.is-error) - no clickable illusion. Per-image resolve measured +440 ms (219 directories -> two thousand
         # realpath calls) and per-image lstat +48 ms more, all paying for a case the downstream endpoint already blocks.
@@ -98,10 +118,27 @@ def list_directory(
             "preview_images": preview,
         })
 
+    found = paths.iter_images(target, recursive=recursive)
+    if recursive:
+        # os.walk may pass through a junction to outside. The image's own lstat would look normal even
+        # though an ancestor link escaped, so check each ancestor directory once (not every image's path).
+        allowed_dirs = {target: True}
+        candidates: set[Path] = set()
+        for image in found:
+            parent = image.parent
+            while parent not in allowed_dirs and parent not in candidates:
+                candidates.add(parent)
+                parent = parent.parent
+        for directory in sorted(candidates, key=lambda item: len(item.parts)):
+            allowed_dirs[directory] = (
+                allowed_dirs.get(directory.parent, False) and _entry_under_roots(directory)
+            )
+        found = [image for image in found if allowed_dirs.get(image.parent, False)]
+
     images: list[dict[str, Any]] = []
     captions = 0
-    for image in paths.iter_images(target, recursive=recursive):
-        if not _under_roots(image):
+    for image in found:
+        if not _entry_under_roots(image):
             continue
         stat = image.stat()
         # The same loop both counts and reports the per-image has_caption (§4.2) - otherwise, to learn which

@@ -339,3 +339,19 @@ def test_the_crop_panel_behaves_headlessly_against_a_fake_dom() -> None:
     )
     assert done.returncode == 0, "crop panel behavior criteria failed:\n%s\n%s" % (done.stdout, done.stderr)
     assert "crop harness: all assertions passed" in done.stdout
+
+
+DETECT_HARNESS = REPO / "test" / "fixtures" / "crop_detect_harness.mjs"
+
+
+def test_the_detection_flow_follows_the_resolution_and_reapplies_after_a_manual_edit() -> None:
+    node = shutil.which("node")
+    if node is None:
+        pytest.skip("no node on this machine")
+    assert DETECT_HARNESS.is_file(), "missing headless detection fixture %s" % DETECT_HARNESS
+    done = subprocess.run(
+        [node, str(DETECT_HARNESS), str(WEB)],
+        capture_output=True, encoding="utf-8", errors="replace",
+    )
+    assert done.returncode == 0, "crop detection behavior criteria failed:\n%s\n%s" % (done.stdout, done.stderr)
+    assert "crop detect harness: all assertions passed" in done.stdout

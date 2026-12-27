@@ -51,6 +51,11 @@ export const ROUTES = Object.freeze({
   scaleStream: "GET /api/scale/stream",
   scaleCancel: "POST /api/scale/cancel",
   cropApply: "POST /api/crop/apply",
+  cropDetect: "POST /api/crop/detect",
+  cropDetectors: "GET /api/crop/detectors",
+  cropDetectorDownload: "POST /api/crop/detectors/download",
+  cropDetectorDownloadStatus: "GET /api/crop/detectors/download/status",
+  cropDetectorDownloadCancel: "POST /api/crop/detectors/download/cancel",
 });
 
 /** Thumbnail sizes accepted by /api/images/thumb. The gallery only ever uses GRID. */
@@ -277,6 +282,17 @@ export const api = {
    * archived path, the rectangle that was really applied and the real output size.
    */
   cropApply: (payload) => request("cropApply", { body: payload }),
+  /**
+   * Section 4.17: suggest boxes for one image (read-only). The answer carries the display size the
+   * boxes are in, so the dialog never maps a rectangle against the raw header.
+   */
+  cropDetect: (payload) => request("cropDetect", { body: payload }),
+  /** Section 4.17: the detector catalog plus which models are installed here. */
+  cropDetectors: () => request("cropDetectors"),
+  /** Section 4.17: start downloading one detector model -> 202 {job_id} (poll the status route). */
+  cropDetectorDownload: (id) => request("cropDetectorDownload", { body: { id } }),
+  cropDetectorDownloadStatus: (jobId) => request("cropDetectorDownloadStatus", { query: { job_id: jobId } }),
+  cropDetectorDownloadCancel: (jobId) => request("cropDetectorDownloadCancel", { body: { job_id: jobId } }),
 };
 
 /** SSE endpoint for autotag progress; consumed with EventSource, not fetch. */

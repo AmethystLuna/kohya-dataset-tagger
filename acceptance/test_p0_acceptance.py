@@ -3030,3 +3030,93 @@ def test_A46_the_manual_reorder_moves_the_front_and_the_end_blocks(api_client, a
     assert first.is_file() and second.is_file()
 
 
+
+
+# --------------------------------------------------------------------------
+# A47  detection suggestions (section 4.17 supplement)
+# --------------------------------------------------------------------------
+
+
+def test_A47_detection_suggestions_are_read_only(api_client, api_sandbox, monkeypatch, tmp_path) -> None:
+    """A47: the detector catalog and the suggestion endpoint. With **no installed model** the
+    answer is 200 with empty lists and every requested kind in `missing` - an absent model is a
+    normal state, not an error. The boxes are reportable in display coordinates, the detection
+    size follows the training resolution, and the call writes nothing."""
+    from PIL import Image
+
+    from kohya_dataset_tagger.autotag import detectors
+
+    # No model on this machine's real search roots either: discovery is pointed at an empty dir so
+    # the criterion is about the endpoint, not about what happens to be installed here.
+    empty = tmp_path / "no-models"
+    empty.mkdir()
+    monkeypatch.setattr(detectors, "_roots", lambda: (empty,))
+
+    work = api_sandbox / "a47"
+    root = work / "dataset"
+    root.mkdir(parents=True, exist_ok=True)
+    Image.new("RGB", (3000, 2000), (10, 20, 30)).save(root / "1.png", "PNG")
+    rotated = Image.new("RGB", (200, 100), (5, 5, 5))
+    exif = rotated.getexif()
+    exif[0x0112] = 6
+    rotated.save(root / "3.jpg", "JPEG", quality=90, exif=exif)
+    outside = api_sandbox.parent / "a47_outside"
+    outside.mkdir(exist_ok=True)
+    Image.new("RGB", (50, 50), (1, 1, 1)).save(outside / "4.png", "PNG")
+    (root / "5.txt").write_bytes(b"not an image")
+
+    def fingerprint() -> dict:
+        return {path.name: (path.stat().st_size, path.stat().st_mtime_ns, path.read_bytes())
+                for path in sorted(root.rglob("*")) if path.is_file()}
+
+    before = fingerprint()
+
+    # 1. the catalog: four entries, none installed, capability/evidence/url present
+    catalog = api_client.get("/api/crop/detectors")
+    assert catalog.status_code == 200, catalog.text[:300]
+    listed = catalog.json()
+    assert listed["capabilities"] == ["face", "head", "body"]
+    assert len(listed["models"]) == 4
+    assert all(item["installed"] is False for item in listed["models"])
+    assert {item["capability"] for item in listed["models"]} == {"face", "head", "body"}
+    face = [item for item in listed["models"] if item["id"] == "anime-face-v1.4-n"][0]
+    assert face["evidence"] == "measured" and face["url"].startswith("https://huggingface.co/")
+
+    # 2. no model installed: 200, empty boxes, every kind missing, the display frame reported
+    resp = api_client.post("/api/crop/detect", json={"src": str(root / "1.png")})
+    assert resp.status_code == 200, resp.text[:300]
+    body = resp.json()
+    assert (body["display_width"], body["display_height"]) == (3000, 2000)
+    assert body["missing"] == ["face", "head", "body"]
+    assert body["boxes"] == {"face": [], "head": [], "body": []}
+    assert body["models"] == {"face": None, "head": None, "body": None}
+    assert body["size"] == 1024
+
+    # 3. display coordinates on an EXIF-rotated photo: 200x100 with orientation 6 is shown 100x200
+    turned = api_client.post("/api/crop/detect", json={"src": str(root / "3.jpg"), "kinds": ["face"]})
+    assert turned.status_code == 200, turned.text[:300]
+    assert (turned.json()["display_width"], turned.json()["display_height"]) == (100, 200)
+    assert turned.json()["kinds"] == ["face"]
+
+    # 4. the detection long side is the training resolution's long side in full (sanity-guarded)
+    assert api_client.post("/api/crop/detect", json={
+        "src": str(root / "1.png"), "target": {"width": 1536, "height": 1024}}).json()["size"] == 1536
+    assert api_client.post("/api/crop/detect", json={
+        "src": str(root / "1.png"), "target": {"width": 512, "height": 512}}).json()["size"] == 512
+    assert api_client.post("/api/crop/detect", json={
+        "src": str(root / "1.png"), "target": {"width": 2048, "height": 2048}}).json()["size"] == 2048
+    assert api_client.post("/api/crop/detect", json={
+        "src": str(root / "1.png"), "target": {"width": 4096, "height": 4096}}).json()["size"] == 4096
+    assert api_client.post("/api/crop/detect", json={
+        "src": str(root / "1.png"), "target": {"width": 32768, "height": 32768}}).json()["size"] == 4096
+
+    # 5. the path checks are the apply endpoint's, and a malformed body is 422
+    assert api_client.post("/api/crop/detect", json={"src": str(outside / "4.png")}).status_code == 403
+    assert api_client.post("/api/crop/detect", json={"src": str(root / "nope.png")}).status_code == 404
+    assert api_client.post("/api/crop/detect", json={"src": str(root / "5.txt")}).status_code == 400
+    assert api_client.post("/api/crop/detect", json={"src": ""}).status_code == 422
+    assert api_client.post("/api/crop/detect", json={
+        "src": str(root / "1.png"), "kinds": ["face", "tail"]}).status_code == 422
+
+    # 6. read-only: no file appeared, changed or was removed
+    assert fingerprint() == before

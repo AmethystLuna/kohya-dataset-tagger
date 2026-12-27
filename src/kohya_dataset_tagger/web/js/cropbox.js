@@ -469,3 +469,198 @@ export function zoomView(view, base, stage, factor, anchor) {
     stage,
   );
 }
+
+
+// ---------------------------------------------------------------------------
+// Composition (section 4.17, detection): detected boxes -> candidate rectangles
+// ---------------------------------------------------------------------------
+
+/** The preset ids, in the order the candidate strip shows them: tight to loose. */
+export const COMPOSE_PRESETS = ["closeup", "bust", "half", "full", "group"];
+
+/** What each preset consumes. "group" needs faces; everything else needs one subject chain. */
+export const COMPOSE_NEEDS = Object.freeze({
+  closeup: "head",
+  bust: "head",
+  half: "body",
+  full: "body",
+  group: "face",
+});
+
+const COMPOSE_RATIO = 3 / 4;
+
+function boxArea(box) {
+  return Math.max(0, box.width) * Math.max(0, box.height);
+}
+
+function boxCentre(box) {
+  return { x: box.x + box.width / 2, y: box.y + box.height / 2 };
+}
+
+function covers(box, point) {
+  return (
+    point.x >= box.x &&
+    point.x <= box.x + box.width &&
+    point.y >= box.y &&
+    point.y <= box.y + box.height
+  );
+}
+
+/** The smallest box containing the point - the most specific parent in a box list. */
+function smallestContaining(boxes, point) {
+  const hit = boxes.filter((box) => covers(box, point)).sort((a, b) => boxArea(a) - boxArea(b));
+  return hit.length ? hit[0] : null;
+}
+
+function unionOf(boxes) {
+  if (!boxes.length) return null;
+  const left = Math.min(...boxes.map((box) => box.x));
+  const top = Math.min(...boxes.map((box) => box.y));
+  const right = Math.max(...boxes.map((box) => box.x + box.width));
+  const bottom = Math.max(...boxes.map((box) => box.y + box.height));
+  return { x: left, y: top, width: right - left, height: bottom - top };
+}
+
+/** Scale about the centre: growth keeps the subject where it was. */
+function expand(box, factor) {
+  const width = box.width * factor;
+  const height = box.height * factor;
+  return {
+    x: box.x + box.width / 2 - width / 2,
+    y: box.y + box.height / 2 - height / 2,
+    width,
+    height,
+  };
+}
+
+/** Grow (never shrink) to the target ratio, centred, then clamp to the frame. */
+export function fitRatio(rect, ratio, frame) {
+  if (!ratio) return clampRect(rect, frame);
+  let width = Math.max(1, rect.width);
+  let height = Math.max(1, rect.height);
+  if (width / height > ratio) height = width / ratio;
+  else width = height * ratio;
+  const left = rect.x + rect.width / 2 - width / 2;
+  const top = rect.y + rect.height / 2 - height / 2;
+  return clampRect({ x: left, y: top, width, height }, frame);
+}
+
+function primaryFace(faces, frame, policy) {
+  if (!faces.length) return null;
+  if (policy === "center") {
+    const centre = { x: frame.width / 2, y: frame.height / 2 };
+    return faces
+      .slice()
+      .sort((a, b) => {
+        const ca = boxCentre(a);
+        const cb = boxCentre(b);
+        const da = Math.hypot(ca.x - centre.x, ca.y - centre.y);
+        const db = Math.hypot(cb.x - centre.x, cb.y - centre.y);
+        return da - db;
+      })[0];
+  }
+  return faces.slice().sort((a, b) => boxArea(b) - boxArea(a))[0];
+}
+
+/** Head for a face: the detected head that contains the face centre, else an upscaled face box. */
+function headFor(face, heads, headScale) {
+  if (!face) return null;
+  const hit = smallestContaining(heads, boxCentre(face));
+  return hit || expand(face, headScale);
+}
+
+/** Body for a head: the detected body that contains the head centre, else none. */
+function bodyFor(head, bodies) {
+  if (!head) return null;
+  return smallestContaining(bodies, boxCentre(head));
+}
+
+/**
+ * Turn detected boxes into candidate crop rectangles.
+ *
+ * Pure geometry: no DOM, no state, no request. Each preset that the available boxes can serve
+ * becomes one candidate; a preset whose capability is missing is simply absent (the panel is where
+ * "this model is not installed" is said). A candidate is a suggestion - the caller applies it to
+ * the crop box, where every existing gesture takes over.
+ *
+ * @param {{face?: object[], head?: object[], body?: object[]}} boxes
+ * @param {{presets?: string[], frame: {width: number, height: number}, ratio?: number|null,
+ *          policy?: string, headScale?: number, target?: {width: number, height: number}|null}} options
+ * @returns {{id: string, rect: {x: number, y: number, width: number, height: number}}[]}
+ */
+export function compose(boxes, options) {
+  const source = boxes || {};
+  const faces = (source.face || []).filter((box) => box && box.width > 0 && box.height > 0);
+  const heads = (source.head || []).filter((box) => box && box.width > 0 && box.height > 0);
+  const bodies = (source.body || []).filter((box) => box && box.width > 0 && box.height > 0);
+  const frame = options.frame;
+  const ratio = options.ratio || COMPOSE_RATIO;
+  const policy = options.policy || "largest";
+  const headScale = options.headScale || 1.7;
+  const presets = options.presets && options.presets.length ? options.presets : COMPOSE_PRESETS;
+  const target = options.target || null;
+
+  const face = primaryFace(faces, frame, policy);
+  const head = face ? headFor(face, heads, headScale) : heads.length ? primaryFace(heads, frame, policy) : null;
+  const body = bodyFor(head, bodies);
+  const out = [];
+
+  const push = (id, rect) => {
+    if (!rect) return;
+    let fitted = fitRatio(rect, ratio, frame);
+    if (target && target.width > 0 && target.height > 0) {
+      // normalizeArea answers {rect, clamped}; the candidate carries the rectangle only.
+      fitted = normalizeArea(fitted, ratio, target.width * target.height, frame).rect;
+    }
+    out.push({ id, rect: fitted });
+  };
+
+  /**
+   * A portrait candidate is **height-driven**: the vertical extent is the meaning ("bust", "half
+   * body"), and the width follows from the ratio. Deriving it from the subject's width instead
+   * makes "bust" and "half" collapse onto the same rectangle whenever the body is narrower than
+   * the ratio - which is the normal case for a standing figure.
+   */
+  const around = (anchor, height, topOffset) => {
+    const boxHeight = Math.max(1, height);
+    const boxWidth = boxHeight * ratio;
+    const centreX = anchor.x + anchor.width / 2;
+    return {
+      x: centreX - boxWidth / 2,
+      y: anchor.y + topOffset,
+      width: boxWidth,
+      height: boxHeight,
+    };
+  };
+
+  for (const id of presets) {
+    if (id === "closeup") {
+      if (!head) continue;
+      const height = head.height * 1.55;
+      push(id, {
+        x: head.x + head.width / 2 - (height * ratio) / 2,
+        y: head.y + head.height / 2 - height / 2,
+        width: height * ratio,
+        height,
+      });
+    } else if (id === "bust") {
+      if (body) push(id, around(body, body.height * 0.42, 0));
+      else if (head) push(id, around(head, head.height * 3.4, -head.height * 0.15));
+    } else if (id === "half") {
+      if (body) push(id, around(body, body.height * 0.62, 0));
+      else if (head) push(id, around(head, head.height * 5, -head.height * 0.15));
+    } else if (id === "full") {
+      if (body) push(id, around(body, body.height * 1.08, -body.height * 0.04));
+      else if (head) push(id, wholeFrame(frame));
+    } else if (id === "group") {
+      // A group needs faces: the panel disables this preset without a face model, so the geometry
+      // must not quietly offer it from heads alone (COMPOSE_NEEDS says the same thing).
+      if (!faces.length) continue;
+      const subjects = faces;
+      const union = unionOf(subjects.slice().sort((a, b) => boxArea(b) - boxArea(a)).slice(0, 4));
+      if (union) push(id, expand(union, 1.08));
+    }
+  }
+  return out;
+}
+

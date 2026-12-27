@@ -308,6 +308,67 @@ assert.equal(tooBig.clamped, true, "a frame that cannot hold the target area mus
 assert.ok(tooBig.rect.width <= 800 && tooBig.rect.height <= 600);
 assert.equal(tooBig.rect.width, tooBig.rect.height, "the ratio survives the reduction");
 
+// Composition (section 4.17 detection): detected boxes -> candidate rectangles. The candidates
+// are height-driven so that "bust" and "half" cannot collapse onto one rectangle, every candidate
+// honours the requested ratio, and a missing capability removes exactly the presets that need it.
+{
+  const detectFrame = box.frameOf(1000, 1500);
+  const detected = {
+    face: [{ x: 400, y: 300, width: 100, height: 100 }],
+    head: [{ x: 380, y: 280, width: 150, height: 150 }],
+    body: [{ x: 300, y: 250, width: 420, height: 900 }],
+  };
+  const candidates = box.compose(detected, { frame: detectFrame });
+  assert.deepEqual(
+    candidates.map((item) => item.id),
+    ["closeup", "bust", "half", "full", "group"],
+    "every preset the boxes can serve becomes one candidate, in the frozen order",
+  );
+  const byId = Object.fromEntries(candidates.map((item) => [item.id, item.rect]));
+  for (const rect of Object.values(byId)) {
+    assert.ok(rect.width <= 1000 && rect.height <= 1500, "a candidate is clamped to the frame");
+    assert.ok(rect.x >= 0 && rect.y >= 0, "a candidate never starts outside the frame");
+    assert.ok(Math.abs(rect.width / rect.height - 0.75) < 0.01, "a candidate honours the portrait ratio");
+  }
+  assert.notDeepEqual(byId.bust, byId.half, "bust and half must not collapse onto the same rectangle");
+  assert.ok(byId.closeup.height < byId.bust.height && byId.bust.height < byId.half.height && byId.half.height < byId.full.height);
+
+  // A head alone still serves close-up / bust / half (a head is derivable from a face, not the
+  // reverse); full falls back to the whole frame, and group is absent without a face.
+  const headOnly = box.compose({ head: [{ x: 380, y: 280, width: 150, height: 150 }] }, { frame: detectFrame });
+  assert.deepEqual(headOnly.map((item) => item.id), ["closeup", "bust", "half", "full"]);
+  assert.deepEqual(headOnly[3].rect, { x: 0, y: 0, width: 1000, height: 1500 });
+
+  // Only the checked presets are produced.
+  assert.deepEqual(
+    box.compose(detected, { frame: detectFrame, presets: ["bust"] }).map((item) => item.id),
+    ["bust"],
+  );
+
+  // The dialogue's ratio lock reaches the candidates: a 1:1 lock turns every candidate square.
+  const square = box.compose(detected, { frame: detectFrame, ratio: 1, presets: ["bust", "half"] });
+  for (const item of square) assert.equal(item.rect.width, item.rect.height);
+
+  // The "scale after crop" switch: with a target area the candidate carries it (no resampling).
+  const normalized = box.compose(detected, {
+    frame: detectFrame, presets: ["bust"], target: { width: 600, height: 800 },
+  })[0].rect;
+  const area = normalized.width * normalized.height;
+  assert.ok(Math.abs(area - 600 * 800) / (600 * 800) < 0.02, "a candidate carries the target area");
+
+  // Subject policy: the face nearest the centre wins over the larger one at the edge.
+  const twoFaces = {
+    face: [
+      { x: 10, y: 10, width: 200, height: 200 },
+      { x: 470, y: 700, width: 60, height: 60 },
+    ],
+  };
+  const centred = box.compose(twoFaces, { frame: detectFrame, ratio: 1, presets: ["closeup"], policy: "center", headScale: 1 })[0].rect;
+  assert.ok(Math.abs(centred.x + centred.width / 2 - 500) < 60, "the centre policy follows the nearest face");
+  const largest = box.compose(twoFaces, { frame: detectFrame, ratio: 1, presets: ["closeup"], policy: "largest", headScale: 1 })[0].rect;
+  assert.ok(largest.x < 200, "the largest policy follows the big face at the edge");
+}
+
 // The numeric fields obey the lock too: the exact path must not be able to break a shape the
 // mouse keeps. The edited box drives, the partner follows, and the frame caps the pair instead
 // of clamping one axis on its own (which is exactly how a lock would silently be lost).
@@ -446,9 +507,10 @@ const startButton = findOne(panelHost, (node) => node.id === "btn-crop-start");
 const cancelButton = findOne(panelHost, (node) => node.className === "btn btn-danger");
 const switches = findAll(panelHost, (node) => node.type === "checkbox");
 assert.ok(startButton && cancelButton, "the panel needs a start and a cancel button");
-assert.equal(switches.length, 2, "scale-after-crop and tag-after-crop");
+assert.equal(switches.length, 3, "scale-after-crop, tag-after-crop and the detection switch");
 assert.equal(switches[0].checked, true, "scaling after the crop is on: that is the combined case");
 assert.equal(switches[1].checked, false, "tagging is opt-in");
+assert.equal(switches[2].checked, false, "detection is opt-in: the crop panel is unchanged until it is turned on");
 
 panel.onShow();
 assert.equal(startButton.disabled, false, "a scope with images can start");
@@ -475,11 +537,20 @@ const normalizeButton = findOne(dialog, (node) => node.textContent === t("crop.n
 const resetButton = findOne(dialog, (node) => node.textContent === t("crop.reset"));
 const aspectSelect = findOne(dialog, (node) => node.className === "crop-aspect");
 const image = findOne(dialog, (node) => node.tagName === "IMG");
-const rectFields = findAll(dialog, (node) => node.tagName === "INPUT" && node.type === "number");
+const rectFields = findAll(dialog, (node) => node.tagName === "INPUT" && node.type === "number" && String(node.className).indexOf("crop-frame-") < 0);
 assert.ok(confirmButton && skipButton && finishButton && normalizeButton && resetButton, "the dialog controls must exist");
 assert.equal(rectFields.length, 4, "X / Y / width / height");
 assert.equal(aspectSelect.children.length, box.ASPECT_PRESETS.length, "one option per preset");
 assert.ok(String(image.src).indexOf("/api/images/raw") >= 0, "the dialog must draw the original, not the thumbnail cache");
+
+// The detection strip lives under the stage and is a control, not a canvas layer. With no model
+// installed the run tile is the only thing in it, and it is disabled - the panel says why.
+const candidateStrip = findOne(dialog, (node) => node.className === "crop-candidates");
+assert.ok(candidateStrip, "the dialog carries the candidate strip under the stage");
+const runTile = findOne(candidateStrip, (node) => node.className === "crop-candidate-run");
+assert.ok(runTile, "the strip starts with the run tile");
+assert.equal(runTile.disabled, true, "with no detector installed there is nothing to run");
+assert.equal(findAll(candidateStrip, (node) => node.className === "crop-candidate").length, 0);
 const rectNow = () => rectFields.map((field) => field.value);
 
 // The default box is the whole frame; the image load is what gives the overlay its scale.

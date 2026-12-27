@@ -385,3 +385,158 @@ def test_an_unknown_format_or_extra_key_is_422(env) -> None:
     assert _apply(
         env.client, src=str(src), crop={"width": 10, "height": 10, "nope": 1}
     ).status_code == 422
+
+
+# ---------------------------------------------------------------------------
+# 7. detection suggestions (§4.17): read-only boxes for the dialog's candidate strip
+# ---------------------------------------------------------------------------
+
+
+def _detect(client: TestClient, **payload):
+    return client.post("/api/crop/detect", json=payload)
+
+
+def test_detect_is_a_normal_answer_when_no_model_is_installed(env) -> None:
+    response = _detect(env.client, src=str(env.dataset / "1_post" / "1.png"))
+
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["display_width"] == 3000 and body["display_height"] == 2000
+    assert body["missing"] == ["face", "head", "body"]
+    assert body["boxes"] == {"face": [], "head": [], "body": []}
+    assert body["models"] == {"face": None, "head": None, "body": None}
+    assert body["kinds"] == ["face", "head", "body"]
+    assert body["size"] == 1024
+
+
+def test_detect_path_checks_match_the_apply_endpoint(env) -> None:
+    assert _detect(env.client, src=str(env.outside / "6.png")).status_code == 403
+    assert _detect(env.client, src=str(env.dataset / "nope.png")).status_code == 404
+    assert _detect(env.client, src=str(env.dataset / "1_post" / "5.png")).status_code == 400
+    assert _detect(env.client, src=str(env.dataset / "1_post" / "1.txt")).status_code == 400
+    assert _detect(env.client, src="").status_code == 422
+    assert _detect(env.client, src=str(env.dataset / "1_post" / "1.png"), kinds=["face", "tail"]).status_code == 422
+
+
+def test_detect_reports_the_display_frame_of_a_rotated_photo(env, monkeypatch) -> None:
+    from kohya_dataset_tagger.api import detect as detect_module
+
+    seen: dict[str, object] = {}
+
+    def fake_detect(image, kinds, *, frame, size):
+        seen["frame"] = frame
+        seen["size"] = size
+        seen["kinds"] = list(kinds)
+        seen["work"] = image.size
+        return {
+            "boxes": {kind: [{"x": 1, "y": 2, "width": 3, "height": 4, "score": 0.9}] for kind in kinds},
+            "models": {kind: "fake" for kind in kinds},
+            "missing": [],
+            "size": size,
+            "elapsed_ms": 0,
+        }
+
+    monkeypatch.setattr(detect_module.detectors, "detect", fake_detect)
+
+    # 3.jpg is 200x100 with EXIF orientation 6: it is displayed as 100x200.
+    response = _detect(env.client, src=str(env.dataset / "1_post" / "3.jpg"), kinds=["face"])
+
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert (body["display_width"], body["display_height"]) == (100, 200)
+    assert seen["frame"] == (100, 200)
+    assert seen["work"] == (100, 200)
+    assert seen["kinds"] == ["face"]
+    assert body["boxes"]["face"][0] == {"x": 1, "y": 2, "width": 3, "height": 4, "score": 0.9}
+
+
+def test_detect_derives_its_input_size_from_the_training_resolution(env, monkeypatch) -> None:
+    from kohya_dataset_tagger.api import detect as detect_module
+
+    sizes: list[int] = []
+
+    def fake_detect(image, kinds, *, frame, size):
+        sizes.append(size)
+        return {"boxes": {}, "models": {}, "missing": list(kinds), "size": size, "elapsed_ms": 0}
+
+    monkeypatch.setattr(detect_module.detectors, "detect", fake_detect)
+    src = str(env.dataset / "1_post" / "1.png")
+
+    _detect(env.client, src=src, target={"width": 1536, "height": 1024})
+    _detect(env.client, src=src, target={"width": 512, "height": 512})
+    _detect(env.client, src=src, target={"width": 2048, "height": 2048})
+    _detect(env.client, src=src, target={"width": 4096, "height": 4096})
+    _detect(env.client, src=src, target={"width": 32768, "height": 32768})
+
+    assert sizes == [1536, 512, 2048, 4096, 4096]
+
+
+def test_detectors_endpoint_lists_the_catalog(env) -> None:
+    response = env.client.get("/api/crop/detectors")
+
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["capabilities"] == ["face", "head", "body"]
+    assert len(body["models"]) == 4
+    by_id = {item["id"]: item for item in body["models"]}
+    assert by_id["photo-face-yunet-2023mar"]["installed"] is False
+    assert by_id["anime-face-v1.4-n"]["evidence"] == "measured"
+    assert by_id["anime-face-v1.4-n"]["url"].startswith("https://huggingface.co/deepghs/")
+
+
+
+def test_detector_download_validates_and_needs_a_model_root(env) -> None:
+    # The env fixture configures no model search root: there is nowhere to put a downloaded model.
+    resp = env.client.post("/api/crop/detectors/download", json={"id": "anime-face-v1.4-n"})
+    assert resp.status_code == 409, resp.text[:300]
+    assert resp.json()["error"]["code"] == "no_model_root"
+    bad = env.client.post("/api/crop/detectors/download", json={"id": "no-such-model"})
+    assert bad.status_code == 400
+    assert bad.json()["error"]["code"] == "unknown_model"
+    assert env.client.get("/api/crop/detectors/download/status", params={"job_id": "nope"}).status_code == 404
+    assert env.client.post("/api/crop/detectors/download/cancel", json={"job_id": "nope"}).status_code == 404
+
+
+
+def test_detector_download_job_completes_and_flips_installed(env, monkeypatch) -> None:
+    import time
+
+    from kohya_dataset_tagger import config
+    from kohya_dataset_tagger.api import detect as detect_module
+
+    models = env.tmp / "detector-models"
+    models.mkdir()
+    config.load(env={}, roots=[env.dataset], thumb_cache_dir=env.tmp / "thumbs2", model_search_roots=[models])
+
+    spec = detect_module.detectors.CATALOG[0]
+    seen = {}
+
+    def fake_download(model_id, dest_root, progress=None, cancel=None):
+        seen["model"] = model_id
+        target = Path(dest_root) / model_id / "model.onnx"
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(b"stub")
+        if progress is not None:
+            progress(spec.size_bytes, spec.size_bytes)
+        return target
+
+    monkeypatch.setattr(detect_module.detectors, "download_model", fake_download)
+
+    started = env.client.post("/api/crop/detectors/download", json={"id": spec.id})
+    assert started.status_code == 202, started.text[:300]
+    job_id = started.json()["job_id"]
+
+    body = {}
+    for _ in range(200):
+        body = env.client.get("/api/crop/detectors/download/status", params={"job_id": job_id}).json()
+        if body["state"] != "running":
+            break
+        time.sleep(0.02)
+
+    assert body["state"] == "done", body
+    assert (body["done"], body["total"]) == (spec.size_bytes, spec.size_bytes)
+    assert seen["model"] == spec.id
+
+    catalog = env.client.get("/api/crop/detectors").json()
+    by_id = {item["id"]: item for item in catalog["models"]}
+    assert by_id[spec.id]["installed"] is True, "the downloaded detector must show up as installed"

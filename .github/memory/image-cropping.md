@@ -1,6 +1,6 @@
 ---
 name: image-cropping
-description: Dataset image cropping (section 4.17) - confirm a rectangle per image, archive it beside the source as <stem>_N, the display-coordinate rule (EXIF), keep-format and no-caption-inherited semantics, the box inheritance rule across resolutions, the aspect lock that binds the numeric W/H fields as well as the handle drags, the output-scaling switch that lives in both the panel and the dialog, the zoom/pan canvas view that never moves the crop box, the original-resolution canvas with its crop preview, and how the optional tagger step reuses /api/autotag/run
+description: Dataset image cropping (section 4.17) - confirm a rectangle per image, archive it beside the source as <stem>_N, the display-coordinate rule (EXIF), keep-format and no-caption-inherited semantics, the box inheritance rule across resolutions, the aspect lock that binds the numeric W/H fields as well as the handle drags, the output-scaling switch that lives in both the panel and the dialog, the zoom/pan canvas view that never moves the crop box, the original-resolution canvas with its crop preview, the detector catalog and its read-only suggestion endpoint, the candidate strip, and how the optional tagger step reuses /api/autotag/run
 metadata:
   type: topic
 ---
@@ -106,6 +106,74 @@ that would freeze an order the user has not chosen yet.
     normalize, reset, output scaling) and every canvas gesture is frozen meanwhile, while the switch itself and
     Enter/Esc stay live. Leaving it (or confirming, or moving to the next image) restores the editable view the
     user had; the rectangle is never touched.
+
+## Detection suggestions (added 2026-12-09)
+
+A read-only second half: `POST /api/crop/detect` suggests face / head / body boxes in **display
+coordinates**, the dialog composes them into candidates, and applying one is an ordinary box change.
+Nothing about the archive contract moves: the suggestion ends at `setRect`, and the file is still
+written by `POST /api/crop/apply`.
+
+- **The catalog is data, not weights.** `autotag/detectors.py` carries id / capability / domain /
+  family / threshold / repo / file / size / licence / evidence / upstream URL; **no model file ships
+  in this repository**. Discovery has the two layouts the tagger already taught   (`<root>/<id>/model.onnx`, `models--<org>--<name>/snapshots/*/<file>`), and a capability whose
+  model is absent answers with an empty list plus `missing` - that is the normal pre-download state,
+  never an error.
+- **The download is in-page** (added 2026-12-20): `POST /api/crop/detectors/download {id}` → 202
+  job, polled via `GET .../download/status`, `POST .../download/cancel`. Destination follows the
+  tagger's `_download_root` policy (never the hub cache); flat layout; `.part` → size + catalog
+  sha256 → `os.replace`; endpoints from `download.endpoints()`. The panel lists each missing model
+  with its size and a download button, tracks progress in the job shelf, and re-reads the catalog
+  on completion so a preset that was waiting for its model becomes usable without a reload.
+- **Preset chips have a state matrix, not a disabled-by-missing-model rule** (2026-12-25): with
+  the detection switch on a chip is never disabled. Missing model only marks it `is-missing`
+  (dashed) - the click still toggles: chosen -> deselected and not-chosen -> chosen work in both
+  the installed and the missing column. A chosen-but-missing preset is kept as intent, produces no
+  candidate until its model exists, and the missing row is where it is downloaded. The run tile is
+  the only gate: enabled iff `usablePresets().length > 0`; otherwise disabled with its reason
+  (no preset / no model / chosen presets lack a model). The run composes only usable selected
+  presets.
+- **Display coordinates, once.** The endpoint computes the frame with `scaler.display_size` *before*
+  `draft()` downscales the decode, maps letterbox pixels back through both scales, and echoes
+  `display_width` / `display_height`; an EXIF-rotated photo cannot be mapped with the raw header.
+- **Framing resolution is detection's own number, and it lives in the crop dialog** (2026-12-27):
+  under the candidate strip (with the 框选方式 select) there is a 框选分辨率 width×height pair
+  (`detectSettings.frameWidth/frameHeight`, 0 = follow) and a 跟随目标分辨率 button; entering
+  numbers never calls setResolution (缩放/导出 target untouched). The side panel keeps only
+  profile / presets / policy - the 2026-12-25 version put these rows in the narrow panel and was
+  rejected (crowded, and the dialog is where the box is adjusted). Changing the mode or the pair
+  in the dialog re-runs detection explicitly. The detection long side is `max(F.width, F.height)`,
+  64..4096 sanity guard (absent = 1024). While detection is on, the dialog's output target
+  ("输出缩放到 …", confirm's scale target) is F; with detection off the row is hidden and the
+  shared target stays.
+- **Two framing modes** (`detectSettings.frameMode`, 框选方式): `area` (default) normalises the
+  candidate area to F.width*F.height (ratio-locked by the dialog 比例); `model` keeps the
+  model's box (ratio-fitted, no area normalisation) and confirming scales it to F
+  (buildCropRequest resolution = F). dialog.scale still decides whether the request scales at
+  all; compose's target no longer depends on it.
+- **Composition is geometry, in `cropbox.compose`** (pure, no DOM): head -> close-up, body ->
+  bust / half / full, union of the largest four faces -> group. Candidates are **height-driven** so
+  "bust" and "half" cannot collapse onto the same rectangle; a head is derived from a face
+  (x1.7 anime, x1.4 photo), a body is not; `group` needs faces because the panel disables it
+  without a face model (`COMPOSE_NEEDS`).
+- **The strip is the only detection control in the dialog**: a run/re-detect tile plus one tile per
+  candidate (cover-cropped thumbnail from the preview image, which is already EXIF-upright). Applying
+  a candidate pushes the previous rectangle onto a per-image undo stack (Ctrl/Cmd+Z, cap 20); a drag
+  or a typed value marks the image **touched**, which stops auto-application for that image; a late
+  response whose `index`/token no longer match is dropped. The run tile is an **explicit** click:
+  it always applies its fresh candidate, even after a manual edit (keeping the active preset if
+  the new boxes still offer it), and the apply is undoable; the automatic run after a new image
+  stays guarded by `touched`.
+- **Settings live in `web/js/detectparams.js`**, not in the panel: the repo's rule is one owner per
+  remembered parameter, and `test_web_scale.py` fails if a panel touches storage itself.
+
+Criteria: `test/test_detectors.py` (catalog, discovery, both decoders, NMS, letterbox + frame
+mapping), the detect cases in `test/test_crop_api.py`, the composition section of
+`test/fixtures/crop_harness.mjs`, the detection flow in `test/fixtures/crop_detect_harness.mjs`
+(resolution-driven size, explicit re-detect after a manual edit, chip states), and acceptance **A47**. Known limits: only a photograph face
+model is listed for the photo profile (a photo *body* model has not been sourced yet), thresholds
+are the upstream cards' F1 thresholds per model, and the anime three-model set was measured on one
+12-image sample - not a full-dataset accuracy claim.
 
 ## Known limits
 

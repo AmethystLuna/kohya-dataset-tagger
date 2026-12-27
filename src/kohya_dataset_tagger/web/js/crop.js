@@ -33,15 +33,24 @@
  * closes - one job for the whole batch, so the model loads once and the shelf shows one row.
  */
 import { api, autotagStreamUrl, rawUrl, thumbUrl, THUMB_SIZE } from "./api.js";
+import {
+  DETECT_FRAME_MODES,
+  DETECT_POLICIES,
+  DETECT_PROFILES,
+  readDetectSettings,
+  writeDetectSettings,
+} from "./detectparams.js";
 import { forgetJob, rememberJob } from "./jobstore.js";
 import { t } from "./strings.js";
 import {
   ASPECT_PRESETS,
+  COMPOSE_PRESETS,
   CROP_HANDLES,
   applyNumeric,
   areaOf,
   clampRect,
   clampView,
+  compose,
   fitCanvas,
   fitPreview,
   formatRatio,
@@ -67,6 +76,10 @@ export const CROP_DEFAULTS = Object.freeze({
   scale: true,
   tag: false,
 });
+
+//: How many rectangles the per-image undo stack keeps (one detection apply is one entry).
+const CROP_UNDO_LIMIT = 20;
+
 //: Smallest crop box, in source pixels: below this a drag is a mis-click, not an intention.
 export const CROP_MIN_SIZE = 8;
 //: Snapping distance in **display** pixels; converted to source pixels against the drawn image.
@@ -157,6 +170,11 @@ export function createCropPanel(options) {
   let scaled = CROP_DEFAULTS.scale;
   let tagging = CROP_DEFAULTS.tag;
   let aspectId = CROP_DEFAULTS.aspect;
+  let detectSettings = readDetectSettings();
+  let detectorCatalog = null;
+  let detectorRequest = null;
+  //: model id -> {jobId, state, done, total, error, handle, timer}: the panel's view of a download.
+  let detectorDownloads = {};
   //: Images of the current run: {paths, archived, failed}. Only ever touched by the run.
   let run = null;
   let dialog = null;
@@ -200,6 +218,8 @@ export function createCropPanel(options) {
   };
   function paintLabels() {
     for (const paint of painters) paint();
+    // The preset chips and the summary are rebuilt from data, not registered as painters.
+    paintDetect();
   }
 
   // ---- tab + panel shell ------------------------------------------------
@@ -228,6 +248,62 @@ export function createCropPanel(options) {
     tagHint,
   );
 
+  // ---- detection settings (section 4.17) --------------------------------
+  // L0 is one row: the switch plus a summary of the *current* settings. Everything else lives in
+  // the expanded body, so the panel stays the two-checkbox panel it was until detection is asked for.
+  const detectLegend = paintText(make("legend"), "crop.detect.title");
+  const detectAutoField = checkboxField("crop.detect.auto", detectSettings.enabled);
+  const detectSummary = make("span", "hint");
+  const detectHead = make("div", "row crop-detect-head");
+  detectHead.append(detectAutoField.field, detectSummary);
+
+  const profileSelect = make("select", "crop-detect-profile");
+  for (const value of DETECT_PROFILES) {
+    const option = paintText(make("option"), "crop.detect.profile." + value);
+    option.value = value;
+    profileSelect.append(option);
+  }
+  profileSelect.value = detectSettings.profile;
+  const profileField = make("label", "field");
+  profileField.append(paintText(make("span"), "crop.detect.profile"), profileSelect);
+
+  const presetChips = make("div", "chips crop-detect-presets");
+  const presetField = make("div", "field");
+  presetField.append(paintText(make("span"), "crop.detect.preset"), presetChips);
+
+  const policySelect = make("select", "crop-detect-policy");
+  for (const value of DETECT_POLICIES) {
+    const option = paintText(make("option"), "crop.detect.policy." + value);
+    option.value = value;
+    policySelect.append(option);
+  }
+  policySelect.value = detectSettings.policy;
+  const policyField = make("label", "field-inline");
+  policyField.append(paintText(make("span"), "crop.detect.policy"), policySelect);
+
+  const detectHint = make("div", "crop-detect-missing");
+  const detectSizeLine = make("p", "hint mono");
+  const detectBody = make("div", "crop-detect-body");
+  detectBody.append(profileField, presetField, policyField, detectHint, detectSizeLine);
+
+  const detectBox = make("fieldset", "box crop-detect-box");
+  detectBox.append(detectLegend, detectHead, detectBody);
+  detectAutoField.box.addEventListener("change", () => {
+    detectSettings.enabled = detectAutoField.box.checked === true;
+    writeDetectSettings(detectSettings);
+    if (detectSettings.enabled && !detectorCatalog) void loadDetectors();
+    paintOptions();
+  });
+  profileSelect.addEventListener("change", () => {
+    detectSettings.profile = profileSelect.value;
+    writeDetectSettings(detectSettings);
+    paintDetect();
+  });
+  policySelect.addEventListener("change", () => {
+    detectSettings.policy = policySelect.value;
+    writeDetectSettings(detectSettings);
+    paintDetect();
+  });
   const startButton = copyButton("btn btn-primary", "crop.start");
   startButton.id = "btn-crop-start";
   const cancelButton = copyButton("btn btn-danger", "crop.cancelTag");
@@ -259,6 +335,7 @@ export function createCropPanel(options) {
     hint,
     scopeLine,
     optionsBox,
+    detectBox,
     actions,
     progress,
     summary,
@@ -274,6 +351,22 @@ export function createCropPanel(options) {
     const params = sharedParams();
     const pair = params ? params.resolution() : [1536, 1536];
     return [integerOr(pair[0], 1536), integerOr(pair[1], 1536)];
+  }
+
+  /**
+   * The detection block's own target: the entered framing resolution, or the shared (scale/export)
+   * target while no pair was entered. Writing it never calls setResolution.
+   */
+  function frameResolution() {
+    const width = integerOr(detectSettings.frameWidth, 0);
+    const height = integerOr(detectSettings.frameHeight, 0);
+    if (width >= 1 && height >= 1) return [width, height];
+    return resolution();
+  }
+
+  /** "The target resolution" of the crop dialog: the framing one while detection is on. */
+  function targetResolution() {
+    return detectSettings.enabled === true ? frameResolution() : resolution();
   }
 
   function processing() {
@@ -313,7 +406,7 @@ export function createCropPanel(options) {
    * value the panel acts on but cannot show would be a setting the user has to guess at.
    */
   function paintOptions() {
-    const size = resolution();
+    const size = targetResolution();
     scaleHint.textContent = scaled
       ? t("crop.scaleHintOn", { width: size[0], height: size[1] })
       : t("crop.scaleHintOff");
@@ -322,6 +415,500 @@ export function createCropPanel(options) {
     tagHint.textContent = tagging
       ? t("crop.tagHintOn", { model: model || t("crop.taggerDefault") })
       : t("crop.tagHintOff");
+    paintDetect();
+  }
+
+  // ---- detection: catalog, candidate strip, undo ------------------------
+  function catalogModels() {
+    return (detectorCatalog && detectorCatalog.models) || [];
+  }
+
+  /** capability -> the installed model of the selected profile (catalog order is the preference). */
+  function installForProfile() {
+    const chosen = {};
+    for (const model of catalogModels()) {
+      if (!model.installed) continue;
+      if (model.domain !== detectSettings.profile) continue;
+      if (chosen[model.capability]) continue;
+      chosen[model.capability] = model;
+    }
+    return chosen;
+  }
+
+  /** Which presets the *installed* models can serve; a head is derivable from a face, a body is not. */
+  function presetAvailable(id, caps) {
+    if (id === "half" || id === "full") return Boolean(caps.body);
+    if (id === "group") return Boolean(caps.face);
+    return Boolean(caps.head || caps.face);
+  }
+
+  function detectKinds() {
+    const caps = installForProfile();
+    return ["face", "head", "body"].filter((kind) => Boolean(caps[kind]));
+  }
+
+  /** Selected presets the installed models can serve right now: only these produce candidates. */
+  function usablePresets() {
+    const caps = installForProfile();
+    return detectSettings.presets.filter((id) => presetAvailable(id, caps));
+  }
+
+  function detectLongSide(size) {
+    // The training resolution's long side, in full - a 2048 target must show (and run) at 2048.
+    // The pair of bounds only mirrors the server's sanity guard against a nonsense number.
+    return Math.max(64, Math.min(4096, Math.max(1, Math.max(size[0], size[1]))));
+  }
+
+  function loadDetectors(force) {
+    if (detectorRequest && force !== true) return detectorRequest;
+    detectorRequest = api
+      .cropDetectors()
+      .then((payload) => {
+        detectorCatalog = payload;
+        paintDetect();
+        return payload;
+      })
+      .catch(() => {
+        detectorRequest = null;
+        return null;
+      });
+    return detectorRequest;
+  }
+
+  /**
+   * Paint the panel's detection block. Capability state comes from the catalog endpoint; the
+   * summary is the L0 line, and every control in the body is disabled while the switch is off so a
+   * value cannot be set that the run would ignore.
+   */
+  function paintDetect() {
+    const caps = installForProfile();
+    const enabled = detectSettings.enabled === true;
+    detectAutoField.box.checked = enabled;
+    detectBody.hidden = !enabled;
+    profileSelect.value = detectSettings.profile;
+    policySelect.value = detectSettings.policy;
+
+    presetChips.replaceChildren();
+    for (const id of COMPOSE_PRESETS) {
+      const available = presetAvailable(id, caps);
+      const on = detectSettings.presets.indexOf(id) >= 0;
+      const chip = button("chip" + (on ? " is-on" : "") + (available ? "" : " is-missing"), "");
+      chip.textContent = t("crop.detect.preset." + id);
+      // A missing model is a state of the preset, not a lock on the choice: the chip stays
+      // clickable both ways (select and deselect). What is chosen is the user's intent and is
+      // remembered; what can be served right now is decided at run time (usablePresets).
+      chip.disabled = !enabled;
+      chip.setAttribute("aria-pressed", on ? "true" : "false");
+      chip.dataset.preset = id;
+      if (!available && enabled) chip.title = t("crop.detect.needsModel");
+      chip.addEventListener("click", () => togglePreset(id));
+      presetChips.append(chip);
+    }
+
+    const ready = Object.keys(caps).length;
+    // The summary lists what is *chosen*, not what is currently available: the chips and the hint
+    // say which of them this machine cannot serve, and hiding a chosen preset here would make the
+    // line disagree with the chips right below it.
+    const labels = detectSettings.presets.map((id) => t("crop.detect.preset." + id));
+    detectSummary.textContent = t("crop.detect.summary", {
+      profile: t("crop.detect.profile." + detectSettings.profile),
+      presets: labels.length > 0 ? labels.join(" / ") : t("crop.detect.presetsNone"),
+      ready,
+      total: 3,
+    });
+
+    const missing = ["face", "head", "body"].filter((kind) => !caps[kind]);
+    detectHint.replaceChildren();
+    if (enabled) {
+      if (missing.length === 0) {
+        detectHint.append(make("span", "hint", t("crop.detect.allReady")));
+      } else if (missing.every((kind) => specForKind(kind) === null)) {
+        detectHint.append(make("span", "hint", t("crop.detect.noModels", { path: "models/<id>/model.onnx" })));
+      } else {
+        for (const kind of missing) detectHint.append(missingRow(kind));
+      }
+    }
+    const size = frameResolution();
+    detectSizeLine.textContent = t("crop.detect.size", {
+      width: size[0],
+      height: size[1],
+      size: detectLongSide(size),
+    });
+  }
+
+
+  /** The catalog entry that would fill a capability for the current profile (null when none). */
+  function specForKind(kind) {
+    for (const model of catalogModels()) {
+      if (model.capability !== kind) continue;
+      if (model.domain !== detectSettings.profile) continue;
+      if (model.installed) continue;
+      return model;
+    }
+    return null;
+  }
+
+  function formatMegabytes(bytes) {
+    const value = Number(bytes) / (1024 * 1024);
+    return value >= 10 ? value.toFixed(0) : value.toFixed(1);
+  }
+
+  /** One "missing <kind> model" row: what it is, how big, and the in-page download action. */
+  function missingRow(kind) {
+    const row = make("div", "crop-detect-missing-row");
+    const model = specForKind(kind);
+    if (!model) {
+      row.append(make("span", "hint", t("crop.detect.missingKinds", { kinds: t("crop.detect.kind." + kind) })));
+      return row;
+    }
+    const state = detectorDownloads[model.id] || null;
+    row.append(
+      make(
+        "span",
+        "hint",
+        t("crop.detect.missingOne", {
+          kind: t("crop.detect.kind." + kind),
+          title: model.title,
+          size: formatMegabytes(model.size_bytes),
+        }),
+      ),
+    );
+    if (state && state.state === "running") {
+      const pct = state.total > 0 ? Math.min(100, Math.round((state.done / state.total) * 100)) : 0;
+      row.append(make("span", "hint mono", t("crop.detect.downloading", { pct })));
+      const cancel = button("btn btn-mini crop-detect-download", t("crop.detect.downloadCancel"));
+      cancel.addEventListener("click", () => {
+        void cancelDetectorDownload(model.id);
+      });
+      row.append(cancel);
+    } else if (state && state.state === "starting") {
+      row.append(make("span", "hint mono", t("crop.detect.downloading", { pct: 0 })));
+    } else {
+      const download = button("btn btn-mini crop-detect-download", t("crop.detect.download"));
+      download.dataset.model = model.id;
+      download.addEventListener("click", () => {
+        void startDetectorDownload(model.id);
+      });
+      row.append(download);
+      if (state && state.state === "failed") {
+        row.append(make("span", "hint", t("crop.detect.downloadFailed", { message: state.error })));
+      } else if (state && state.state === "cancelled") {
+        row.append(make("span", "hint", t("crop.detect.downloadCancelled")));
+      }
+    }
+    return row;
+  }
+
+  async function startDetectorDownload(modelId) {
+    const existing = detectorDownloads[modelId];
+    if (existing && (existing.state === "running" || existing.state === "starting")) return;
+    const model = catalogModels().filter((item) => item.id === modelId)[0];
+    if (!model) return;
+    detectorDownloads[modelId] = {
+      jobId: "",
+      state: "starting",
+      done: 0,
+      total: Number(model.size_bytes) || 0,
+      error: "",
+      handle: null,
+      timer: null,
+    };
+    paintDetect();
+    try {
+      const started = await api.cropDetectorDownload(modelId);
+      const jobId = started && started.job_id;
+      if (!jobId) throw new Error(t("common.noJobId"));
+      const state = detectorDownloads[modelId] || {};
+      state.jobId = jobId;
+      state.state = "running";
+      if (shelf && typeof shelf.start === "function") {
+        state.handle = shelf.start({
+          kind: "crop",
+          label: t("crop.detect.downloadLabel", { title: model.title }),
+          total: state.total,
+          cancel: () => {
+            void cancelDetectorDownload(modelId);
+          },
+        });
+      }
+      detectorDownloads[modelId] = state;
+      paintDetect();
+      void pollDetectorDownload(modelId);
+    } catch (err) {
+      detectorDownloads[modelId] = {
+        jobId: "",
+        state: "failed",
+        done: 0,
+        total: Number(model.size_bytes) || 0,
+        error: describeError(err),
+        handle: null,
+        timer: null,
+      };
+      paintDetect();
+    }
+  }
+
+  async function pollDetectorDownload(modelId) {
+    const state = detectorDownloads[modelId];
+    if (!state || state.state !== "running") return;
+    try {
+      const payload = await api.cropDetectorDownloadStatus(state.jobId);
+      state.done = Number(payload.done) || 0;
+      state.total = Number(payload.total) || state.total;
+      if (state.handle && typeof state.handle.update === "function") {
+        state.handle.update({ done: state.done, total: state.total });
+      }
+      if (payload.state === "done") {
+        finishDetectorDownload(modelId, "done", "");
+        await loadDetectors(true);
+        paintDetect();
+        if (dialog) paintCandidates();
+        return;
+      }
+      if (payload.state === "failed" || payload.state === "cancelled") {
+        finishDetectorDownload(modelId, payload.state, payload.error || "");
+        return;
+      }
+      paintDetect();
+      state.timer = setTimeout(() => {
+        void pollDetectorDownload(modelId);
+      }, 400);
+    } catch (err) {
+      state.error = describeError(err);
+      state.timer = setTimeout(() => {
+        void pollDetectorDownload(modelId);
+      }, 1000);
+    }
+  }
+
+  function finishDetectorDownload(modelId, stateName, error) {
+    const state = detectorDownloads[modelId];
+    if (!state) return;
+    state.state = stateName;
+    state.error = error || "";
+    if (state.timer) clearTimeout(state.timer);
+    state.timer = null;
+    if (state.handle && typeof state.handle.finish === "function") state.handle.finish();
+    state.handle = null;
+    paintDetect();
+  }
+
+  async function cancelDetectorDownload(modelId) {
+    const state = detectorDownloads[modelId];
+    if (!state || state.state !== "running" || !state.jobId) return;
+    try {
+      await api.cropDetectorDownloadCancel(state.jobId);
+    } catch (err) {
+      // The next status poll is the authority on whether the job stopped.
+    }
+  }
+
+  function togglePreset(id) {
+    const list = detectSettings.presets.slice();
+    const at = list.indexOf(id);
+    if (at >= 0) list.splice(at, 1);
+    else list.push(id);
+    detectSettings.presets = COMPOSE_PRESETS.filter((value) => list.indexOf(value) >= 0);
+    writeDetectSettings(detectSettings);
+    paintDetect();
+  }
+
+  // The dialog half: boxes -> candidates -> the one crop box, plus one level of undo.
+  function resetDetectFor() {
+    if (!dialog) return;
+    const token = dialog.detect ? dialog.detect.token + 1 : 1;
+    dialog.detect = { status: "idle", token, boxes: null, candidates: [], activeId: null, touched: false, error: "" };
+    dialog.history = [];
+    dialog.stripThumb = null;
+    paintCandidates();
+    loadStripThumb();
+  }
+
+  function pushHistory() {
+    if (!dialog || !dialog.rect) return;
+    dialog.history.push({ x: dialog.rect.x, y: dialog.rect.y, width: dialog.rect.width, height: dialog.rect.height });
+    if (dialog.history.length > CROP_UNDO_LIMIT) dialog.history.shift();
+  }
+
+  function applyCandidate(id) {
+    if (!dialog) return;
+    const candidate = dialog.detect.candidates.filter((item) => item.id === id)[0];
+    if (!candidate) return;
+    if (dialog.rect) pushHistory();
+    dialog.detect.activeId = id;
+    setRect(candidate.rect);
+    paintCandidates();
+  }
+
+  function undoRect() {
+    if (!dialog || dialog.history.length === 0) return;
+    const previous = dialog.history.pop();
+    dialog.detect.activeId = null;
+    setRect(previous);
+    paintCandidates();
+  }
+
+  /**
+   * Run detection for the current image. `explicit` is the click on the run tile: it always
+   * applies the freshly computed candidate (keeping the active preset while the new boxes still
+   * offer one) even after a manual edit - the user asked for a new frame, so `touched` must not
+   * swallow the answer. The automatic run after a new image stays guarded: a touched box is never
+   * overwritten behind the user's back.
+   */
+  async function runDetect(explicit) {
+    if (!dialog || !dialog.frame || dialog.detect.status === "running") return;
+    const kinds = detectKinds();
+    if (kinds.length === 0 || usablePresets().length === 0) {
+      paintCandidates();
+      return;
+    }
+    const index = dialog.index;
+    const token = dialog.detect.token + 1;
+    dialog.detect.token = token;
+    dialog.detect.status = "running";
+    dialog.detect.error = "";
+    paintCandidates();
+    const target = frameResolution();
+    try {
+      const payload = await api.cropDetect({
+        src: dialog.items[index],
+        kinds,
+        target: { width: target[0], height: target[1] },
+      });
+      if (!dialog || dialog.index !== index || dialog.detect.token !== token) return;
+      const presets = usablePresets();
+      dialog.detect.boxes = payload.boxes || {};
+      dialog.detect.candidates = compose(dialog.detect.boxes, {
+        presets,
+        frame: dialog.frame,
+        ratio: currentRatio(),
+        policy: detectSettings.policy,
+        headScale: detectSettings.profile === "photo" ? 1.4 : 1.7,
+        target: detectSettings.frameMode === "area" ? { width: target[0], height: target[1] } : null,
+      });
+      dialog.detect.status = "done";
+      const candidates = dialog.detect.candidates;
+      if (candidates.length > 0 && (explicit === true || dialog.detect.touched !== true)) {
+        const keep = dialog.detect.activeId;
+        const choice = explicit === true && keep && candidates.some((item) => item.id === keep)
+          ? keep
+          : candidates[0].id;
+        applyCandidate(choice);
+        if (explicit === true) dialog.detect.touched = false;
+      } else {
+        paintCandidates();
+      }
+    } catch (err) {
+      if (!dialog || dialog.index !== index || dialog.detect.token !== token) return;
+      dialog.detect.status = "failed";
+      dialog.detect.error = describeError(err);
+      paintCandidates();
+    }
+  }
+
+  /** Keep the dialog framing controls in step with the settings (and hide them when off). */
+  function paintFrameControls() {
+    if (!dialog || !dialog.detectSettingsRow) return;
+    dialog.detectSettingsRow.hidden = detectSettings.enabled !== true;
+    dialog.frameModeSelect.value = detectSettings.frameMode;
+    const frames = frameResolution();
+    if (document.activeElement !== dialog.frameWInput) dialog.frameWInput.value = String(frames[0]);
+    if (document.activeElement !== dialog.frameHInput) dialog.frameHInput.value = String(frames[1]);
+    const own = integerOr(detectSettings.frameWidth, 0) >= 1 && integerOr(detectSettings.frameHeight, 0) >= 1;
+    dialog.frameFollowButton.disabled = !own;
+  }
+
+  /** The strip: a run tile, then one tile per candidate; the active one is the box on the canvas. */
+  function paintCandidates() {
+    if (!dialog || !dialog.strip) return;
+    const strip = dialog.strip;
+    strip.replaceChildren();
+    const running = dialog.detect.status === "running";
+    const has = dialog.detect.candidates.length > 0;
+    const run = button("crop-candidate-run", "");
+    run.textContent = t(has ? "crop.detect.redetect" : "crop.detect.detect");
+    run.disabled = running || usablePresets().length === 0;
+    run.addEventListener("click", () => {
+      void runDetect(true);
+    });
+    strip.append(run);
+    for (const candidate of dialog.detect.candidates) {
+      const tile = button("crop-candidate", "");
+      tile.dataset.preset = candidate.id;
+      if (candidate.id === dialog.detect.activeId) tile.classList.add("is-active");
+      const art = make("canvas", "crop-candidate-art");
+      art.width = 64;
+      art.height = 64;
+      tile.append(art, make("span", "crop-candidate-label", t("crop.detect.preset." + candidate.id)));
+      tile.addEventListener("click", () => applyCandidate(candidate.id));
+      strip.append(tile);
+    }
+    if (running) strip.append(make("span", "hint", t("crop.detect.running")));
+    else if (dialog.detect.status === "failed") {
+      strip.append(make("span", "hint", t("crop.detect.failed", { message: dialog.detect.error })));
+    } else if (dialog.detect.status === "done" && !has) {
+      strip.append(make("span", "hint", t("crop.detect.empty")));
+    } else if (usablePresets().length === 0 && dialog.detect.status !== "done") {
+      strip.append(make("span", "hint", noUsablePresetMessage()));
+    }
+    paintFrameControls();
+    paintThumbs();
+  }
+
+  /** Why the run tile is off: no preset chosen, no model installed, or every chosen preset lacks one. */
+  function noUsablePresetMessage() {
+    if (detectSettings.presets.length === 0) return t("crop.detect.noPresets");
+    if (detectKinds().length === 0) return t("crop.detect.noModels", { path: "models/<id>/model.onnx" });
+    return t("crop.detect.presetsNeedModel");
+  }
+
+  function loadStripThumb() {
+    if (!dialog || typeof Image !== "function") return;
+    const index = dialog.index;
+    const img = new Image();
+    img.onload = () => {
+      if (!dialog || dialog.index !== index) return;
+      dialog.stripThumb = img;
+      paintThumbs();
+    };
+    img.src = thumbUrl(dialog.items[index], THUMB_SIZE.PREVIEW);
+  }
+
+  function paintThumbs() {
+    if (!dialog || !dialog.stripThumb) return;
+    for (const tile of dialog.strip.children || []) {
+      const art = tile.children && tile.children[0];
+      const id = tile.dataset && tile.dataset.preset;
+      if (!id || !art || typeof art.getContext !== "function") continue;
+      const candidate = dialog.detect.candidates.filter((item) => item.id === id)[0];
+      if (candidate) drawCandidate(art, candidate.rect, dialog.stripThumb);
+    }
+  }
+
+  /** Cover-crop of the candidate rectangle from the preview thumbnail (already EXIF-upright). */
+  function drawCandidate(canvas, rect, img) {
+    const ctx = canvas.getContext("2d");
+    if (!ctx || !img.naturalWidth || !dialog || !dialog.frame) return;
+    const scale = img.naturalWidth / dialog.frame.width;
+    const sourceWidth = Math.max(1, rect.width * scale);
+    const sourceHeight = Math.max(1, rect.height * scale);
+    const side = Math.min(sourceWidth, sourceHeight);
+    const left = rect.x * scale + (sourceWidth - side) / 2;
+    const top = rect.y * scale + (sourceHeight - side) / 2;
+    const size = canvas.width || 64;
+    ctx.clearRect(0, 0, size, size);
+    ctx.drawImage(img, left, top, side, side, 0, 0, size, size);
+  }
+
+  async function maybeDetect() {
+    if (!dialog || detectSettings.enabled !== true) return;
+    if (!detectorCatalog) await loadDetectors();
+    if (!dialog || detectSettings.enabled !== true) return;
+    if (usablePresets().length === 0) {
+      paintCandidates();
+      return;
+    }
+    await runDetect();
   }
 
   // ---- the confirmation dialog ------------------------------------------
@@ -399,6 +986,44 @@ export function createCropPanel(options) {
     canvasEl.append(image, boxEl);
     const stage = make("div", "crop-stage");
     stage.append(canvasEl);
+    // The candidate strip: run/re-run plus one tile per composed preset. It sits under the stage
+    // (a vertical column of five would be taller than the stage itself) and never on the canvas.
+    const strip = make("div", "crop-candidates");
+    // The framing controls sit beside the candidate strip they produce: the dialog is where the
+    // box is adjusted, while the side panel only keeps what chooses the candidates (presets,
+    // policy). They only exist while auto framing is on.
+    const frameModeSelect = make("select", "crop-frame-mode");
+    for (const value of DETECT_FRAME_MODES) {
+      const option = make("option", "", t("crop.detect.frameMode." + value));
+      option.value = value;
+      frameModeSelect.append(option);
+    }
+    frameModeSelect.value = detectSettings.frameMode;
+    const frameModeField = make("label", "field-inline");
+    frameModeField.append(make("span", "", t("crop.detect.frameMode")), frameModeSelect);
+
+    const frameWInput = numberInput(0, 1, 16384);
+    const frameHInput = numberInput(0, 1, 16384);
+    frameWInput.className = "crop-frame-w";
+    frameHInput.className = "crop-frame-h";
+    frameWInput.setAttribute("aria-label", t("crop.width"));
+    frameHInput.setAttribute("aria-label", t("crop.height"));
+    const frameFollowButton = button("btn btn-mini crop-frame-follow", t("crop.detect.frameFollow"));
+    const frameStart = frameResolution();
+    frameWInput.value = String(frameStart[0]);
+    frameHInput.value = String(frameStart[1]);
+    const frameField = make("label", "field-inline crop-frame-field");
+    frameField.append(
+      make("span", "", t("crop.detect.frame")),
+      frameWInput,
+      make("span", "", "×"),
+      frameHInput,
+      frameFollowButton,
+    );
+    const detectSettingsRow = make("div", "row crop-detect-settings");
+    detectSettingsRow.append(frameModeField, frameField);
+    detectSettingsRow.hidden = detectSettings.enabled !== true;
+
 
     const readout = make("div", "hint mono");
     //: The output-scaling switch, on the readout line: the sentence it changes is the one that
@@ -422,13 +1047,14 @@ export function createCropPanel(options) {
     const dialogActions = make("div", "row crop-actions");
     dialogActions.append(finishButton, skipButton, confirmButton);
 
-    shell.append(head, toolbar, stage, outputRow, wroteLine, keyHint, errorLine, dialogActions);
+    shell.append(head, toolbar, stage, strip, detectSettingsRow, outputRow, wroteLine, keyHint, errorLine, dialogActions);
     backdrop.append(shell);
     document.body.append(backdrop);
 
     return {
       backdrop, shell, counter, aspectSelect, xInput, yInput, wInput, hInput, scaleBox,
-      normalizeButton, resetButton, previewBox, image, stage, canvasEl, boxEl, handles, readout, wroteLine,
+      normalizeButton, resetButton, previewBox, image, stage, strip, canvasEl, boxEl, handles, readout, wroteLine,
+      frameModeSelect, frameWInput, frameHInput, frameFollowButton, detectSettingsRow,
       keyHint, errorLine, finishButton, skipButton, confirmButton, restoreFocusTo,
     };
   }
@@ -506,7 +1132,7 @@ export function createCropPanel(options) {
 
   function paintReadout() {
     if (!dialog) return;
-    const size = resolution();
+    const size = targetResolution();
     const rect = dialog.rect;
     dialog.readout.textContent = t("crop.readout", {
       frameWidth: dialog.frame.width,
@@ -603,6 +1229,7 @@ export function createCropPanel(options) {
     const inside = target === dialog.boxEl || String(target.className || "").indexOf("crop-box") >= 0;
     const pan = button === 1 || dialog.space === true || (!handle && !inside);
     const mode = pan ? "pan" : handle || "move";
+    if (!pan && dialog.detect) dialog.detect.touched = true;
     if (event.preventDefault) event.preventDefault();
     dialog.drag = {
       mode,
@@ -753,7 +1380,8 @@ export function createCropPanel(options) {
   /** The one-click "make the crop box area the target size" (section 4.17). */
   function normalize() {
     if (!dialog) return;
-    const size = resolution();
+    if (dialog.detect) dialog.detect.touched = true;
+    const size = targetResolution();
     const result = normalizeArea(dialog.rect, currentRatio(), size[0] * size[1], dialog.frame);
     setRect(result.rect);
     dialog.errorLine.textContent = result.clamped
@@ -783,6 +1411,7 @@ export function createCropPanel(options) {
    */
   function readNumeric(edited, commit) {
     if (!dialog || !dialog.frame || !dialog.rect) return;
+    if (dialog.detect) dialog.detect.touched = true;
     setRect(
       applyNumeric(
         {
@@ -805,6 +1434,11 @@ export function createCropPanel(options) {
 
   function onDialogKeyDown(event) {
     if (!dialog) return;
+    if ((event.ctrlKey || event.metaKey) && String(event.key || "").toLowerCase() === "z") {
+      event.preventDefault();
+      undoRect();
+      return;
+    }
     if (event.key === "Escape") {
       event.preventDefault();
       endRun();
@@ -907,6 +1541,7 @@ export function createCropPanel(options) {
       dialog.confirmButton.textContent = t("crop.confirm");
       setBusy(false);
       dialog.confirmButton.disabled = true;
+      resetDetectFor();
       return;
     }
     const frame = frameOf(
@@ -926,6 +1561,8 @@ export function createCropPanel(options) {
     resetDialogFor(index);
     paintDialog();
     setBusy(false);
+    resetDetectFor();
+    void maybeDetect();
   }
 
   /** The next image opens editable: the preview is an explicit check, not a mode of the run. */
@@ -951,6 +1588,9 @@ export function createCropPanel(options) {
     if (finished.restoreFocusTo && typeof finished.restoreFocusTo.focus === "function") {
       finished.restoreFocusTo.focus();
     }
+    // The dialog owns the framing resolution / mode now: the panel's size line and hint have to
+    // pick up what was changed there.
+    paintOptions();
   }
 
   /**
@@ -971,7 +1611,7 @@ export function createCropPanel(options) {
       src: path,
       rect: dialog.rect,
       scale: dialog.scale,
-      resolution: resolution(),
+      resolution: targetResolution(),
       processing: processing(),
     });
     setBusy(true);
@@ -1043,6 +1683,9 @@ export function createCropPanel(options) {
       view: null,
       canvasSize: null,
       lastWrite: "",
+      detect: { status: "idle", token: 0, boxes: null, candidates: [], activeId: null, touched: false, error: "" },
+      history: [],
+      stripThumb: null,
     });
     dialog.stage.addEventListener("pointerdown", onPointerDown);
     dialog.stage.addEventListener("pointermove", onPointerMove);
@@ -1069,12 +1712,50 @@ export function createCropPanel(options) {
       // still holds the value the next image will be confirmed with.
       if (dialog.frame && dialog.rect) paintReadout();
     });
+    // The framing controls belong to the dialog (they sit beside the candidate strip). A change
+    // re-runs detection explicitly: the candidate must reflect the new mode / resolution.
+    dialog.frameModeSelect.addEventListener("change", () => {
+      if (!dialog) return;
+      detectSettings.frameMode = dialog.frameModeSelect.value;
+      writeDetectSettings(detectSettings);
+      paintFrameControls();
+      void runDetect(true);
+    });
+    const commitFrameSize = () => {
+      if (!dialog) return;
+      const width = Number(dialog.frameWInput.value);
+      const height = Number(dialog.frameHInput.value);
+      if (!(width >= 1 && height >= 1 && width <= 16384 && height <= 16384)) {
+        paintFrameControls();
+        return;
+      }
+      detectSettings.frameWidth = Math.round(width);
+      detectSettings.frameHeight = Math.round(height);
+      writeDetectSettings(detectSettings);
+      paintFrameControls();
+      if (dialog.frame && dialog.rect) paintReadout();
+      void runDetect(true);
+    };
+    dialog.frameWInput.addEventListener("change", commitFrameSize);
+    dialog.frameHInput.addEventListener("change", commitFrameSize);
+    dialog.frameFollowButton.addEventListener("click", () => {
+      if (!dialog) return;
+      detectSettings.frameWidth = 0;
+      detectSettings.frameHeight = 0;
+      writeDetectSettings(detectSettings);
+      paintFrameControls();
+      if (dialog.frame && dialog.rect) paintReadout();
+      void runDetect(true);
+    });
     dialog.previewBox.addEventListener("change", () => {
       if (!dialog) return;
       setPreview(dialog.previewBox.checked === true);
     });
     dialog.normalizeButton.addEventListener("click", () => normalize());
-    dialog.resetButton.addEventListener("click", () => setRect(defaultRect()));
+    dialog.resetButton.addEventListener("click", () => {
+      if (dialog && dialog.detect) dialog.detect.touched = true;
+      setRect(defaultRect());
+    });
     for (const input of [dialog.xInput, dialog.yInput, dialog.wInput, dialog.hInput]) {
       // `input` is the live half: the partner box follows while the number is typed, which is
       // what "the two boxes are locked" means. `change` commits (Enter or leaving the field) and
@@ -1109,6 +1790,7 @@ export function createCropPanel(options) {
     }
     paintScope();
     dialog.confirmButton.focus();
+    void loadDetectors();
     await showImage(0);
   }
 
@@ -1332,6 +2014,9 @@ export function createCropPanel(options) {
       if (dialog) paintReadout();
     });
   }
+  // The detector catalog is what the panel's detection block reads to say "this model is missing,
+  // download it here" - loading it only at run start would leave the panel claiming no model exists.
+  void loadDetectors();
   paintLabels();
   paintOptions();
   paintScope();

@@ -619,6 +619,11 @@ truth is already the structured fields.
 | GET | `/scale/stream` | `?job_id=` | SSE: one `progress` per image, a final `done{finished:true}`, see §4.14 |
 | POST | `/scale/cancel` | `{job_id}` | 202 `{cancelled: bool}`, see §4.14 |
 | POST | `/crop/apply` | `{src,crop:{x,y,width,height},format,scale?}` | 200 `{src,archived,format,crop,crop_requested,orig_width,orig_height,crop_width,crop_height,output_width,output_height,scale,resampled,upscale_skipped,copied,warnings}`, see §4.17 |
+| GET | `/crop/detectors` | - | 200 `{capabilities,models:[{id,title,domain,capability,family,input_size,threshold,repo,file,size_bytes,license,evidence,url,installed,path}]}` - the detection catalog plus what is installed here, see §4.17 supplement |
+| POST | `/crop/detect` | `{src,kinds?,target?}` | 200 `{src,display_width,display_height,kinds,boxes:{face:[{x,y,width,height,score}],head:[],body:[]},models,missing,size,elapsed_ms}` - **read-only** suggestions, see §4.17 supplement |
+| POST | `/crop/detectors/download` | `{id}` | 202 `{job_id}` - start a detector-model download (§4.17 supplement); 400 `unknown_model`, 409 `no_model_root`, a second click while running returns the same job_id |
+| GET | `/crop/detectors/download/status` | `?job_id=` | 200 `{job_id,model,state,done,total,error}` - `state` in `running` / `done` / `failed` / `cancelled`; 404 `unknown_job` |
+| POST | `/crop/detectors/download/cancel` | `{job_id}` | 202 `{cancelled: true}` - idempotent; 404 `unknown_job` |
 | GET | `/dataset/toml/status` | `?root=` | `{root,path,exists,mtime,size}` - whether the **dataset root** has the file, by one `stat`; never creates it, never returns its contents, see §4.16 |
 
 `op` supports: `replace` / `append` / `remove` / `regex_replace` / `normalize` / `sort_danbooru`.
@@ -1931,6 +1936,114 @@ directory), so there is no second user-supplied path and no loopback gate.
   (`/images/raw`), so its zoom is real detail - at the cost of decoding one full-size image while the dialog is
   open. Fine placement still comes from the numeric fields and the snapping.
 
+#### 4.17 supplement: detection suggestions (added 2026-12-09)
+
+**What it is.** A suggestion, not a write: one request reads one image and returns `face` / `head` /
+`body` boxes in **display coordinates**. The confirmation dialog composes them into candidates
+(close-up, bust, half body, full body, group) and applies one; from that moment it is the ordinary
+crop box - draggable, typed into, ratio-locked, previewed, and finally written by the unchanged
+`POST /api/crop/apply`. Nothing here touches the filesystem, the archive naming, or the caption
+rules; that is why the crop contract above does not change.
+
+**The catalog is data, not weights.** `autotag/detectors.py` carries the list (id, capability,
+domain, family, threshold, repo, file, size, licence, evidence, upstream URL) and the two discovery
+layouts: `<search root>/<id>/model.onnx` (a hand download) and
+`models--<org>--<name>/snapshots/*/<file>` (the HuggingFace cache). **No model file ships in this
+repository.** A capability whose model is missing is a normal answer - empty list + `missing` -
+never an error, because "no detector installed" is the state before the user downloads one.
+
+**Request / response**
+
+    POST /api/crop/detect
+    {
+      "src": "F:\\datasets\\myset\\1_post\\1.png",
+      "kinds": ["face", "head", "body"],          // optional; default: all three
+      "target": {"width": 1536, "height": 1536}    // optional; the training resolution
+    }
+    200 {
+      "src": "...", "display_width": 3000, "display_height": 2000,
+      "kinds": ["face","head","body"],
+      "boxes": {"face": [{"x": 120, "y": 80, "width": 90, "height": 90, "score": 0.85}], "head": [], "body": []},
+      "models": {"face": "anime-face-v1.4-n", "head": null, "body": null},
+      "missing": ["head", "body"], "size": 1536, "elapsed_ms": 120
+    }
+
+**Rules**
+
+1. **Display coordinates.** `display_width` / `display_height` are the EXIF-transposed frame, the
+   same pair `GET /api/images/meta` reports and the dialog draws. The work image is decoded at most
+   `size` on the long side and the boxes are mapped back, so the response never describes the
+   downscaled buffer.
+2. **The detection long side follows the requested target in full**: `max(target.width,
+   target.height)` - a 2048 target detects at 2048, a 512 one at 512. Only a sanity guard of
+   64..4096 applies (and 1024 when `target` is absent). The frontend sends its framing resolution
+   here (rule 9), which is the shared target resolution unless the detection block overrides it.
+3. `kinds` is a subset of `face` / `head` / `body`; empty or unknown is 422. Order is preserved.
+4. Errors match `/api/crop/apply`: 403 `outside_roots`, 404 `not_found`, 400 `not_a_file` /
+   `unsupported_image` / `decode_failed`, 422 for a malformed body.
+5. **Composition is frontend geometry** (`cropbox.compose`, pure, no DOM): head -> close-up, body ->
+   bust / half / full, union of the largest four faces -> group. A head is derived from the face box
+   when the head model is absent (x1.7 anime, x1.4 photo); a body is **not** derived. Candidates
+   are height-driven so "bust" and "half" cannot collapse onto the same rectangle.
+6. Applying a candidate is a box change like any other: it is undoable (Ctrl/Cmd+Z, one stack per
+   image, capped at 20), and a manual edit or a typed value stops auto-application for that image.
+   Re-running detection is an explicit click, never automatic - and that click always applies its
+   fresh candidate (keeping the active preset while the new boxes still offer it), even after a
+   manual edit: the user asked for a new frame, so the touched guard must not swallow the answer.
+7. With no detector installed the switch stays available and the body lists the missing models with
+   their in-page download; the dialog's run tile is disabled and says why. The crop tool keeps
+   working exactly as it did before.
+8. **Preset chips - one state matrix, never disabled by a missing model.** While the detection switch
+   is off the body (and its chips) is hidden and the chosen presets are remembered. While it is on a
+   chip is never disabled; a click toggles the choice in all four cells:
+
+   | preset    | model installed (capability available)   | model missing                                        |
+   |-----------|------------------------------------------|------------------------------------------------------|
+   | not chosen| click -> selected; next detect yields it | click -> selected (intent kept, marked is-missing); it yields no candidate until the model exists; the missing row offers Download |
+   | chosen    | click -> deselected; no longer yielded   | click -> deselected (allowed); still no candidate     |
+
+   Only the run tile is gated: enabled iff at least one *selected* preset is serviceable right now
+   (`usablePresets().length > 0`); otherwise disabled with the reason on the strip (no preset chosen /
+   no model installed / the chosen presets lack a model). Composition filters to the serviceable
+   selected presets; a chosen-but-unservable preset stays chosen and starts yielding once its model
+   is installed (no reload).
+9. **The framing resolution is detection's own number, not a second shared setting - and it lives IN
+   the crop dialog.** Under the candidate strip (with the 框选方式 select) there is a 框选分辨率
+   width×height pair (`detectSettings.frameWidth/frameHeight`, 0 = follow) and a 跟随目标分辨率
+   button: unset it follows the shared target resolution; entering numbers stores a detection-owned
+   override (1..16384) that never calls `setResolution` and never changes the 缩放/导出 target. The
+   detection long side is `max(F.width, F.height)` (64..4096 guard). While detection is on the
+   dialog's "output scales to ..." target is F; the dialog ratio (比例) still constrains every
+   candidate. With detection off the row is hidden and the dialog keeps using the shared resolution.
+   Changing the mode or the pair in the dialog re-runs detection explicitly. The side panel keeps
+   only the choice of candidates (profile / presets / policy) - no framing rows.
+10. **Two framing modes** (`detectSettings.frameMode`, the 框选方式 select in the dialog):
+    - `area` 按分辨率定面积 (default): the candidate is `normalizeArea(fitRatio(modelBox, ratio), F.area)`
+      - its area equals F.width*F.height, under the dialog's ratio (1:1 + 1024x1024 -> 1024x1024).
+    - `model` 模型框 → 缩放到分辨率: the candidate keeps the model-derived (ratio-fitted) box
+      un-normalised; confirming sends the scale target F (buildCropRequest resolution = F) and the
+      backend area-normalises the output to F. `dialog.scale` (裁剪后缩放到目标分辨率) still toggles
+      whether any scaling is sent; compose's target no longer depends on it.
+    The mode is remembered with the other detection settings (`kdt.cropDetect`); switching it never
+    writes the shared resolution.
+
+**Downloading a model.** The catalog says what exists; the download is an **in-page action**, like the
+tagger's. `POST /api/crop/detectors/download {id}` starts a job (202 `{job_id}`);
+`GET .../download/status?job_id=` is polled for `{state, done, total, error}` and
+`POST .../download/cancel {job_id}` asks the worker to stop. The destination is the tagger's own
+download-root policy (never the HF hub cache), flat layout `<root>/<id>/model.onnx`. The bytes go to
+a `.part` file, the size and the catalog's `sha256` are verified, then `os.replace`. Endpoints are
+`download.endpoints()` in order (KOHYA_TAGGER_HF_ENDPOINT → huggingface.co → hf-mirror.com); a cancel
+never falls back to another endpoint. **This is the only route in this supplement that writes** —
+one model file, never a dataset image. The panel lists the missing models for the selected profile
+with their size and a Download button; after completion it re-reads the catalog, so a preset that was
+only waiting for its model (is-missing, maybe chosen) becomes serviceable without a reload.
+
+**Why in `autotag/`.** That package already owns model discovery through the search roots; a second
+discovery path in `core/` would be a second answer to "where is a model?", which this repository
+has settled once. The dependency direction is unchanged (`api -> autotag`), and `autotag` imports no
+`core` module.
+
 ### 4.18 Opening a Directory in the OS File Manager (requirement added 2026-10-13)
 
 **The problem to solve**: everything this app does happens inside the page, and a browser cannot open a
@@ -2020,6 +2133,7 @@ measurement gives the result.
 | **A35b** | `regex_replace_text`'s whole-segment replacement: commas in the replacement string **are split into new tags by the trainer's rule**; `prepend` puts the new tags at the front | me |
 | **A36** | **Image scaling/export** (§4.14): an image with more area than the target is scaled to `new width×new height ≈ the target area` (aspect ratio unchanged, no cropping); an image with less area keeps **the same dimensions** under `no_upscale=true` (the default) and is only enlarged with it off; the caption is copied **byte-for-byte** next to the target image; when the dimensions are unchanged and the format is the same the output is **byte-identical** to the source (no re-encoding); **the export covers exactly the listed images** - one image listed while `root` holds two writes one image and its caption, in the list's order, a duplicate entry is one file, and an empty or absent list is 400 `no_images` with no target directory created (the widened export is unreachable); an image outside `root` is 400 `image_outside_root`; a target directory outside the allowlist gets 403, one inside the source directory gets 400 `target_inside_root`; the target directory is left with no `.tmp-scale-*` and the source mtime is unchanged; with `write_dataset_toml=true` a dataset.toml appears in the target root; the frontend fixture `scale_harness.mjs` really runs `scale.js` over the shared scope control and the request really carries that control's list, **and the panel's parameters survive a reload while the permissions do not** (the fixture seeds nothing but a storage entry and reads the controls and the request back; see §4.14's "The parameters are remembered") | me |
 | **A44** | **Image cropping (§4.17)**: `POST /api/crop/apply` writes the rectangle's window **beside the source** as `<stem>_<n><ext>` - `_1`, then `_2`, stepping over a file the user made and **never overwriting it**, leaving the source's bytes, size and mtime untouched and no `.tmp-scale-*` behind; a box that sticks out of the frame is **clamped and reported** (`crop` vs `crop_requested` + a `warnings` entry), not rejected; `format:"keep"` keeps a `.jpeg` source a `.jpeg` archive; **no caption is inherited**; the rectangle is in **display coordinates** (an EXIF orientation-6 photo is cropped the way it is shown); with the scaling half, a box whose area already equals `target_width x target_height` comes out at `scale == 1.0` with `resampled == false`; a source outside the allowlist is 403 and creates nothing. The frontend fixture `crop_harness.mjs` really runs `crop.js` + `cropbox.js` (the confirmed rectangle reaches the request, the box is carried over between images, a locked ratio survives a drag and a typed width/height, the dialog's output-scaling switch reaches the request body and the panel switch, the canvas zooms and pans without moving the crop box (and the box cannot swallow the wheel), the dialog draws the original with a one-shot thumbnail fallback, the preview shows only the crop and freezes every option, a failed write stays on the same image, and the tagger step calls the existing `/api/autotag/run` with the Tagger tab's settings) | me |
+| **A47** | **Detection suggestions (§4.17 supplement, added 2026-12-09)**: `GET /api/crop/detectors` lists the catalog with `installed:false` when a model is absent; `POST /api/crop/detect` with **no installed model** answers **200** with empty lists and `missing` = all requested kinds (an absent model is not an error), writes nothing and leaves the directory fingerprint unchanged; 403 / 404 / 400 path checks match `/api/crop/apply`; the response's `display_width/height` are the **EXIF-transposed** pair (an orientation-6 JPEG comes back swapped); `size` is `max(target.width, target.height)` held to the 64..4096 sanity guard (2048 -> 2048); and the frontend composition (`cropbox.compose`, exercised by `crop_harness.mjs`) turns face/head/body boxes into candidates whose aspect equals the requested ratio, clamps to the frame, drops exactly the presets whose capability is missing, and keeps "bust" and "half" distinct | me |
 | **A43** | **The dataset root's `dataset.toml` is a read-only fact (§4.16)**: `GET /api/dataset/toml/status?root=` answers `exists:false` before the file is there and `exists:true` **with that file's real mtime and size** afterwards, at `<root>/dataset.toml`; a nested subdirectory answers about its own file, not the dataset's; an out-of-bounds root is 403. **Read-only, scored by fingerprinting the whole directory around every call**: no file is created (asking about a root without a toml does not create one), no mtime moves, no `.bak` appears, and no byte of the directory changes - the endpoint writes nothing. **The strip does not guess**: an independent node probe over the real `readiness.js` shows a failed request painting `readiness.tomlUnread` (never the "not generated" claim), and a **clean export report with no file on disk painting 未生成, not 就绪** - the report describes a plan, the endpoint describes the file, and the plan may not stand in for it | me |
 | **A37** | **Backend messages are localizable (§4.9 supplement 4)**: the `warnings` / `skipped` of `POST /api/dataset/toml` are unchanged, while `warning_items` / `skipped_items` are supplied item-for-item in the same order and length with `text` / `reason` **byte-for-byte identical** to the old arrays; each code's `params` match the frozen table; the error shape gains `params`, and `outside_roots` / `not_found` / `not_a_directory` carry `{"path": ...}`; the frontend uses the translation when `hasKey("msg."+code)` hits and the placeholders are fully filled, otherwise it **displays the backend's original text verbatim** (falsification: change `text` or delete a `msg.*` key and it turns red) | me |
 | **A45** | **Opening a directory in the OS file manager (§4.18)**: `POST /api/fs/reveal` really starts the platform's launcher **for the resolved directory inside the allowlist** and answers `{path, launcher}`; a directory **outside** the allowlist is 403 `outside_roots` **and the launcher is not called at all** (the assertion covers the negative: a refused request must not open a window); a file is 400 `not_a_directory`; a missing path is 404; a machine without a launcher is 500 `no_file_manager` with the path in `params`, not a silent 200. The frontend half is the same shape as every other surface: `#btn-open-folder` sits on the grid's own toolbar next to refresh (pinned by `test_web_filter.py`), is greyed out while no directory is open, calls `api.revealDir(state.dir)`, reports a failure with `gallery.openFolderFailed` instead of swallowing it, and the palette's `browse.openFolder` entry runs the very same `openInFileManager()` the button's listener does. The picker's **current-location breadcrumb** (§4.12) is scored here too: `picker_harness.mjs` really runs `picker.js` and asserts the segments read root → … → the directory itself, that the last segment is not a button, and that clicking an ancestor navigates there | me |

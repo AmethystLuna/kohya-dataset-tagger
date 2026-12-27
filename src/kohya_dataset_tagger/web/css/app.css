@@ -1500,3 +1500,48 @@ body.is-resizing { cursor: col-resize; user-select: none; }
    row is merely hovered, because "shown, not hidden, with its reason" is the point. */
 .palette-why { margin-left: auto; color: var(--warn); font-size: 12px; text-align: right; }
 .palette-item.is-unavailable .palette-why { color: var(--text-dim); }
+
+
+/* Section 4.17 detection: the panel block is a summary row plus an expanded body, and the dialog
+   candidate strip is one row under the stage - never an overlay on the canvas. */
+.crop-detect-head { justify-content: space-between; margin: 0; flex-wrap: nowrap; }
+.crop-detect-head .hint { margin: 0; min-width: 0; text-align: right; }
+.crop-candidates { display: flex; align-items: flex-start; flex-wrap: wrap; gap: 6px; margin: 6px 0 2px; }
+.crop-candidate {
+  width: 64px; padding: 3px; cursor: pointer; text-align: center;
+  background: var(--bg-panel); border: 1px solid var(--line); border-radius: 5px;
+}
+.crop-candidate.is-active { border-color: var(--accent); box-shadow: 0 0 0 1px var(--accent) inset; }
+.crop-candidate-art { display: block; width: 56px; height: 56px; margin: 0 auto; border-radius: 3px; background: var(--bg-elev); }
+.crop-candidate-label { display: block; font-size: 11px; color: var(--text-dim); margin-top: 2px; }
+.crop-candidate.is-active .crop-candidate-label { color: var(--accent); }
+.crop-candidate-run {
+  min-width: 64px; height: 62px; padding: 3px 6px; cursor: pointer;
+  background: transparent; border: 1px dashed var(--line); border-radius: 5px;
+  color: var(--text-dim); font-size: 11px; line-height: 1.2;
+}
+.crop-candidate-run:disabled { opacity: .45; cursor: not-allowed; }
+
+
+/* A preset chip is a <button> (the tag chips are spans): the browser's own button chrome would
+   make a selected or unavailable preset look like neither. */
+button.chip { cursor: pointer; color: var(--text); font: inherit; }
+button.chip.is-on { border-color: var(--accent); background: var(--accent-dim); }
+button.chip:disabled { opacity: .45; cursor: not-allowed; }
+/* A missing model does not disable the chip: it stays toggleable and only says "needs its model"
+   (dashed edge), so a selected preset whose model is absent can still be deselected. */
+button.chip.is-missing { border-style: dashed; color: var(--text-dim); }
+button.chip.is-missing.is-on { color: var(--text); }
+
+
+/* The missing-model rows: one line each, with the in-page download action on the same row. */
+.crop-detect-missing { display: flex; flex-direction: column; gap: 4px; margin: 4px 0 0; }
+.crop-detect-missing-row { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; }
+.crop-detect-missing-row .hint { margin: 0; }
+.crop-detect-download { flex: 0 0 auto; }
+/* The framing controls live in the crop dialog, on their own row under the candidate strip. */
+.crop-detect-settings { gap: 16px; align-items: center; margin: 4px 0 0; }
+.crop-detect-settings .field-inline { gap: 6px; }
+.crop-frame-w, .crop-frame-h {
+  width: 62px; background: var(--bg-elev); border: 1px solid var(--line); border-radius: 4px; padding: 3px 5px;
+}
